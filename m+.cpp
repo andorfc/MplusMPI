@@ -22,18 +22,6 @@ vector<std::string> MySetKernel(char* KerFilePath)
 	return KernelAccessionList;
 }
 
-//split a string on whitespace
-vector<string> split(string const &input) 
-{ 
-    istringstream buffer(input);
-    vector<string> ret;
-
-    copy(std::istream_iterator<string>(buffer), 
-              std::istream_iterator<string>(),
-              back_inserter(ret));
-    return ret;
-}
-
 //report an error once, stop all processes
 void Quit(int procid, std::string msg)
 {
@@ -43,57 +31,65 @@ void Quit(int procid, std::string msg)
 	exit (EXIT_FAILURE);
 }
 
-int MyProcessVarFile(char* VarFileBuffer, vector<int>& AllColumnIDList, vector<std::string>& AllLociNameList, vector<int>& ActiveColumnIDList, vector<std::string>& ActiveLociNameList, vector<int>& TargetColumnIDList, vector<std::string>& TargetLociNameList, vector<vector<int> >& ColKeyToAllAlleleByPopList, vector<int>& ReferenceOrTargetKey, vector<int>& PloidyList, vector<std::string>& UniqLociNameList)
+//cut the next word (separated by white space) out of p..end, returns false at the end of the line
+static inline bool NextWord(const char*& p, const char* end, const char*& word, size_t& len)
 {
-    //declare variables
-    std::string foo;
-    vector<std::string> foovector;
-    unsigned int k;
+	while (p<end && (*p==' ' || (*p>='\t' && *p<='\r'))) ++p;
+	if (p==end) return false;
+	word = p;
+	if (p+1<end && (p[1]==' ' || p[1]=='\t')) { len = 1; ++p; return true; }
+	while (p<end && !(*p==' ' || (*p>='\t' && *p<='\r'))) ++p;
+	len = p - word;
+	return true;
+}
 
-    int i=0; // i is the row number
+int MyProcessVarFile(char* VarFileBuffer, vector<int>& AllColumnIDList, vector<std::string>& AllLociNameList, vector<int>& ActiveColumnIDList, vector<std::string>& ActiveLociNameList, vector<int>& TargetColumnIDList, vector<std::string>& TargetLociNameList, vector<vector<int> >& ColKeyToAllAlleleByPopList, vector<int>& ReferenceOrTargetKey, vector<int>& PloidyList, vector<std::string>& UniqLociNameList, std::string& Error)
+{
+	unsigned int k;
+	int i=0; // i is the row number
 
-	std::string vfb(VarFileBuffer); //convert char* to string
-    std::istringstream iss(vfb); //open string as a stream
-    while (std::getline(iss, foo)) //cycle line by line, placing line in foo
-    {
-	    //split foo on whitespace
-		foovector = split(foo);
+	const char* p = VarFileBuffer;
+	const char* last = p + strlen(p);
+	while (p<last) //cycle line by line
+	{
+		const char* end = (const char*)memchr(p, '\n', last-p);
+		if (end == NULL) end = last;
+		const char* w[4]; size_t n[4]; int words = 0;
+		while (words<4 && NextWord(p, end, w[words], n[words])) ++words;
+		p = end + 1;
+		if (words == 0) continue; //omit blank lines
 		
-		if (foovector.size() != 0) //omit the hanging last line, which has no information
+		//identify active columns with qualitative data, classify those as reference or target
+		if (words == 4 && n[1] == 1 && *w[1] == '2') //column holds qualitative data
 		{
-		
-			//identify active columns with qualitative data, classify those as reference or target
-			if (foovector[1] == "2") //column holds qualitative data
+			std::string locus(w[0], n[0]);
+			AllColumnIDList.push_back(i);
+			AllLociNameList.push_back(locus);
+			bool r1 = (n[2]==1 && *w[2]=='1'), r0 = (n[2]==1 && *w[2]=='0'), t1 = (n[3]==1 && *w[3]=='1'), t0 = (n[3]==1 && *w[3]=='0');
+			if (r1 && t0) //reference variable
 			{
-				AllColumnIDList.push_back(i);
-				AllLociNameList.push_back(foovector[0]);
-				
-				if ((foovector[2] == "1") && (foovector[3] == "0")) //reference variable
-				{
-					ActiveColumnIDList.push_back(i);
-					ActiveLociNameList.push_back(foovector[0]);
-				}
-				else if ((foovector[2] == "0") && (foovector[3] == "1"))  //target variable
-				{
-					TargetColumnIDList.push_back(i);
-					TargetLociNameList.push_back(foovector[0]);
-				}
+				ActiveColumnIDList.push_back(i);
+				ActiveLociNameList.push_back(locus);
 			}
-		 
-			i++;
-			foovector.clear();  //zero vector foovector
+			else if (r0 && t1)  //target variable
+			{
+				TargetColumnIDList.push_back(i);
+				TargetLociNameList.push_back(locus);
+			}
 		}
-    }
+		i++;
+	}
 	
 	//list unique loci in order of appearance, the columns that belong to each, and whether they are reference(0) or target(1)
 	std::unordered_map<std::string,int> seen;
 	std::unordered_set<int> targets(TargetColumnIDList.begin(), TargetColumnIDList.end());
+	int loc = -1;
 	for (k=0;k<AllLociNameList.size();++k)
 	{
 		int kind = targets.count(AllColumnIDList[k]) ? 1 : 0;
-		std::unordered_map<std::string,int>::iterator it = seen.find(AllLociNameList[k]);
-		int loc;
-		if (it == seen.end())
+		bool same = (k>0 && AllLociNameList[k] == AllLociNameList[k-1]); //the columns of a locus usually follow each other
+		std::unordered_map<std::string,int>::iterator it = same ? seen.end() : seen.find(AllLociNameList[k]);
+		if (!same && it == seen.end())
 		{
 			loc = UniqLociNameList.size();
 			seen[AllLociNameList[k]] = loc;
@@ -102,11 +98,11 @@ int MyProcessVarFile(char* VarFileBuffer, vector<int>& AllColumnIDList, vector<s
 			ReferenceOrTargetKey.push_back(kind);
 			PloidyList.push_back(0);
 		}
-		else loc = it->second;
+		else if (!same) loc = it->second;
 		if (ReferenceOrTargetKey[loc] != kind)
 		{
-			cout << "ERROR:  Some loci are described as both reference and target.  Please check your var file. Quitting...\n\n";
-			exit (EXIT_FAILURE);
+			Error = "Some loci are described as both reference and target.  Please check your var file.";
+			return 1;
 		}
 		ColKeyToAllAlleleByPopList[loc].push_back(AllColumnIDList[k]);
 		PloidyList[loc]++;
@@ -143,378 +139,140 @@ char * MyBigRead(char* DatFilePath)
 	return buffer;
 }
 
-//adds an allele to the appropriate locus in the ActiveAlleleList
-void MyUpdateActiveAlleleList(vector<vector<std::string> >& ActiveAlleleList, int CurrItemIndex, std::string NewAllele) //updates ActiveAlleleList by reference
-{	
-	vector<std::string> OldAlleles;
-	
-	//add to the current array being built or to the appropriate existing array
-	OldAlleles = ActiveAlleleList[CurrItemIndex]; //pull out the list of alleles currently held for this locus
-	OldAlleles.push_back (NewAllele); //add the new allele to the existing list of alleles for the current locus
-	ActiveAlleleList[CurrItemIndex] = OldAlleles; //update ActiveAlleleList by reference
-}
-
-//reduces the master vector of all alleles into subsets containing reference or target loci only
-int MyReduceToRef(vector<vector<vector<int> > > AllAlleleByPopList, vector<int> ReferenceOrTargetKey, vector<vector<vector<int> > >& ActiveAlleleByPopList, vector<vector<vector<int> > >& TargetAlleleByPopList)
+//moves the alleles of all loci into subsets containing reference or target loci only
+int MyReduceToRef(vector<vector<vector<int> > >& AllAlleleByPopList, const vector<int>& ReferenceOrTargetKey, vector<vector<vector<int> > >& ActiveAlleleByPopList, vector<vector<vector<int> > >& TargetAlleleByPopList)
 {
-	unsigned int r, t, i, j;
-	vector<int> b;
-	
-	//resize level 1 of vectors, they contain the same number of populations as AllAlleleByPopList
 	ActiveAlleleByPopList.resize(AllAlleleByPopList.size());
 	TargetAlleleByPopList.resize(AllAlleleByPopList.size());
-	
-	//reserve level 2 of vectors, they contain the number of loci in ReferenceOrTargetKey
-	r = std::count(ReferenceOrTargetKey.begin(), ReferenceOrTargetKey.end(), 0);
-	t = std::count(ReferenceOrTargetKey.begin(), ReferenceOrTargetKey.end(), 1);
-	for (i=0;i<AllAlleleByPopList.size();++i)
+	for (unsigned int i=0;i<AllAlleleByPopList.size();++i) //iterate thru populations
 	{
-		ActiveAlleleByPopList[i].reserve(r);
-		TargetAlleleByPopList[i].reserve(t);
-	}
-
-	
-	for (i=0;i<AllAlleleByPopList.size();++i) //iterate thru populations
-	{
-		for (j=0;j<AllAlleleByPopList[i].size();++j) //iterate thru loci
+		for (unsigned int j=0;j<AllAlleleByPopList[i].size();++j) //iterate thru loci
 		{
-			vector<int>().swap(b);
-			b = AllAlleleByPopList[i][j];
-			
-			if (ReferenceOrTargetKey[j] == 0) //it is a reference locus
-			{
-				ActiveAlleleByPopList[i].push_back(b);
-			}
-			
-			else if (ReferenceOrTargetKey[j] == 1) //it is a target locus
-			{
-				TargetAlleleByPopList[i].push_back(b);
-			}
+			vector<vector<int> >& to = (ReferenceOrTargetKey[j] == 0) ? ActiveAlleleByPopList[i] : TargetAlleleByPopList[i];
+			to.push_back(vector<int>());
+			to.back().swap(AllAlleleByPopList[i][j]);
 		}
 	}
-	//ActiveAlleleByPopList & TargetAlleleByPopList have now been updated
 	return 0;
 }
 
-int MyProcessDatFileIII(char* DatFileBuffer, int procid, vector<int> AllColumnIDList, vector<vector<int> > ColKeyToAllAlleleByPopList, vector<vector<vector<int> > >& AllAlleleByPopList, vector<std::string>& FullAccessionNameList, vector<std::string>& IndivPerPop, vector<int>& AllAlleles, std::string Rarify)
+//Reads the data matrix in one pass over the text.  Alleles are numbered from 0 at each locus, in the order in which they are met.
+//Rarify == "yes": AllAlleleByPopList keeps every allele copy (without missing data), otherwise the different alleles of each
+//population and locus, sorted.  AllAlleles (every copy, with missing data as -9999) is filled only if KeepAll is true (for A*).
+int MyProcessDatFile(char* DatFileBuffer, const vector<int>& AllColumnIDList, const vector<vector<int> >& ColKeyToAllAlleleByPopList, vector<vector<vector<int> > >& AllAlleleByPopList, vector<std::string>& FullAccessionNameList, vector<int>& PopSizes, vector<int>& AllAlleles, unsigned int& row, bool KeepAll, std::string Rarify, std::string& Error)
 {
-	//declare variables
-	std::string foo;
-	vector<std::string> foovector;
-	std::string OldLocusName;
-	std::string CurrLocusName;
-	vector<std::string> LocusNames;
-	vector<vector<std::string> > ActiveAlleleList;
-	vector<std::string> OldAlleles;
-	vector<vector<std::string> > TempList2d;
-	vector<std::string> FilteredData;
-	vector<std::string> ListToFilter;
-	std::string IsNewPop = "no";
-	vector<std::string>::iterator it;
-	
-	//initialize important data structures, unsized
-	vector<vector<set<int> > > AllAlleleByPopListSet; //structure of this 3D vector is:
-	// { { {pop1,loc1 alleles},{pop1,loc2 alleles},...}, { {pop2,loc1 alleles},{pop2,loc2 alleles},...} } }
-	// this is the same structure as the vector<vector<vector<int> > > AllAlleleByPopList
-	// if Rarify == "yes", AllAlleleByPopList just becomes ByPop3d.  if Rarify == "no", ByPop3d is reduced
-	// to unique alleles at each locus using AllAlleleByPopListSet, then converted back into the vector
-	// AllAlleleByPopList, which is updated as a reference
-
-
-	unsigned int i,j,k,l;
-	vector<std::string> bufvec;
-	std::string NewPopID;
-	std::string OldPopID = "init*@#rt4"; //use an unlikely population name for the initialization value
-
-	if (procid == 0) cout << "  Reading data matrix...\n";
-	//start the clock
-	time_t startm,endm;
-	time (&startm);
-
-	//put giant char array buffer into a stream, then delete the buffer to save memory 
-	stringstream s(DatFileBuffer);
-	strcpy(DatFileBuffer,""); //clear char* 
-	
-	
-	//read buffer into a vector, one line per item
-	while (getline(s, foo))//get line from s, put in foo, consecutively
+	//lines as pairs (start, length), without blank lines
+	vector<std::pair<const char*, size_t> > lines;
+	const char* p = DatFileBuffer;
+	const char* last = p + strlen(p);
+	while (p<last)
 	{
-		if (foo.find_first_not_of(" \t\r") != std::string::npos) bufvec.push_back(foo); //skip blank lines
+		const char* end = (const char*)memchr(p, '\n', last-p);
+		if (end == NULL) end = last;
+		const char* q = p; const char* w; size_t n;
+		if (NextWord(q, end, w, n)) lines.push_back(std::make_pair(p, (size_t)(end-p)));
+		p = end + 1;
 	}
+	row = lines.size();
+	if (row == 0) { Error = "The dat file has no rows."; return 1; }
 	
-	s.str(""); //clear stringstream
-	stringstream().swap(s); //release its memory
-	int row = bufvec.size();
-		
-	//sort vector so that individuals from the same population form consecutive elements
-	std::sort(bufvec.begin(), bufvec.end()); //no need to use fancy sort, lexicographic should be fine
-		
-	//split lines of bufvec into 2d vector
-	vector<vector<std::string> > bufvec2d(bufvec.size()); 
-	for (i=0;i<bufvec.size();++i) bufvec2d[i] = split(bufvec[i]);
-	vector<std::string>().swap(bufvec); //clear bufvec
-	
-	if (bufvec2d.empty()) Quit(procid, "The dat file has no rows.");
+	//sort lines so that individuals from the same population are consecutive
+	std::sort(lines.begin(), lines.end(), [](const std::pair<const char*, size_t>& a, const std::pair<const char*, size_t>& b)
+	{
+		int c = memcmp(a.first, b.first, std::min(a.second, b.second));
+		return c != 0 ? c < 0 : a.second < b.second;
+	});
+
+	//locus of each column, -1 = not used
+	unsigned int NumLoci = ColKeyToAllAlleleByPopList.size();
 	unsigned int ncol = 0;
-	for (i=0;i<AllColumnIDList.size();++i) if ((unsigned int)AllColumnIDList[i] + 1 > ncol) ncol = AllColumnIDList[i] + 1;
-	for (i=0;i<bufvec2d.size();++i) if (bufvec2d[i].size() < ncol)
-	{
-		stringstream e; e << "Accession " << bufvec2d[i][0] << " has a row with " << bufvec2d[i].size() << " columns in the dat file, the var file needs " << ncol << ".";
-		Quit(procid, e.str());
-	}
+	for (unsigned int i=0;i<AllColumnIDList.size();++i) if ((unsigned int)AllColumnIDList[i] + 1 > ncol) ncol = AllColumnIDList[i] + 1;
+	vector<int> LocusOfColumn(ncol, -1);
+	for (unsigned int i=0;i<NumLoci;++i) for (unsigned int j=0;j<ColKeyToAllAlleleByPopList[i].size();++j) LocusOfColumn[ColKeyToAllAlleleByPopList[i][j]] = i;
 
-	//stop the clock
-	time (&endm);
-	double dif = difftime (endm,startm);
-	if (procid == 0) 
-	{
-		if (dif==1) cout << "    " << dif << " second.\n";	
-		else cout << "    " << dif << " seconds.\n";
-	}
-	
-	//convert alleles to integer coding to save memory, vector access order 2
-	if (procid == 0) 
-	{
-		cout << "  Recoding data...\n";
-		time (&startm);
-	}
+	//An allele name of up to 8 characters is compared as one 64 bit number.  Longer names get a number of their own that no text has.
+	vector<vector<uint64_t> > AllelesEncountered(NumLoci);
+	std::unordered_map<std::string,uint64_t> LongNames;
+	const uint64_t LongMark = 0xFFFFFFFF00000000ULL;
+	vector<unsigned char> OneCharacter((size_t)NumLoci*128, 255); //number of an allele with a name of one character, 255 = not met yet
+	uint64_t Missing = 0; memcpy(&Missing, "9999", 4);
 
-	vector<vector<int> > bufvec2dint(bufvec2d.size(), vector<int>(bufvec2d[0].size())); //declare and size vector to hold new integer coded alleles
-	unsigned int iz = ColKeyToAllAlleleByPopList.size();
-	for (unsigned int i=0;i<iz;++i) //go thru each locus
+	vector<uint64_t> Seen; //non-rarefied data: alleles 0-63 of each locus in the current population as bits
+	vector<int> codes(KeepAll ? ncol : 0);
+	bool all = (Rarify == "yes");
+	std::string OldPopID;
+	if (KeepAll) AllAlleles.reserve((size_t)row*AllColumnIDList.size());
+
+	for (unsigned int r=0;r<=row;++r)
 	{
-		//get all alleles at the locus
-		vector<std::string> AllelesEncountered; //will contain the unique set of alleles at the locus
-		unsigned int kz = bufvec2d.size();
-		for (unsigned int k=0;k<kz;++k) //go thru all individuals
+		const char* q = NULL; const char* end = NULL; const char* w = NULL; size_t n = 0;
+		if (r<row) { q = lines[r].first; end = q + lines[r].second; NextWord(q, end, w, n); }
+		if (r == row || r == 0 || OldPopID.size() != n || memcmp(OldPopID.data(), w, n) != 0) //the population changes
 		{
-			unsigned int jz = ColKeyToAllAlleleByPopList[i].size();
-			for (unsigned int j=0;j<jz;++j) //get all alleles for an individual at this locus, then move to next indiv
+			if (r>0 && !all) //finish the last one: sorted lists of different alleles
 			{
-				int ColIndex = ColKeyToAllAlleleByPopList[i][j];
-				std::string a = bufvec2d[k][ColIndex];  
-				if (a == "9999") bufvec2dint[k][ColIndex] = -9999; //add the missing data value
-				else
+				vector<vector<int> >& pop = AllAlleleByPopList.back();
+				for (unsigned int k=0;k<NumLoci;++k)
 				{
-					int AlleleInt; //the new, integerized, name of the allele
-					std::vector<std::string>::iterator itr = std::find(AllelesEncountered.begin(), AllelesEncountered.end(), a);
-					if (itr != AllelesEncountered.end()) //the allele has been found before
-					{
-						AlleleInt = itr - AllelesEncountered.begin(); //convert itr to index, the index is the integerized allele name
-						bufvec2dint[k][ColIndex] = AlleleInt; //add the new name
-					}
-					else // you have a new allele
-					{
-						AllelesEncountered.push_back(a); //add new allele to list of those encountered
-						AlleleInt = AllelesEncountered.size() - 1;  //calculate integerized allele name, starts at 0
-						bufvec2dint[k][ColIndex] = AlleleInt;
-					}
+					vector<int> v; v.reserve(__builtin_popcountll(Seen[k]) + pop[k].size());
+					for (uint64_t x=Seen[k];x;x&=x-1) v.push_back(__builtin_ctzll(x));
+					std::sort(pop[k].begin(), pop[k].end());
+					v.insert(v.end(), pop[k].begin(), std::unique(pop[k].begin(), pop[k].end()));
+					pop[k].swap(v);
 				}
 			}
+			if (r == row) break;
+			OldPopID.assign(w, n);
+			FullAccessionNameList.push_back(OldPopID);
+			PopSizes.push_back(0);
+			AllAlleleByPopList.push_back(vector<vector<int> >(NumLoci));
+			Seen.assign(NumLoci, 0);
 		}
-	}
-	
-	//stop the clock
-	if (procid == 0) 
-	{
-		time (&endm);
-		dif = difftime (endm,startm);
-		if (dif==1) cout << "    " << dif << " second.\n";	
-		else cout << "    " << dif << " seconds.\n";	
-	}
+		PopSizes.back()++;
+		vector<vector<int> >& pop = AllAlleleByPopList.back();
 
-	
-	if (procid == 0) cout << "  Building data structures...\n";
-	time (&startm);
-	
-	//simplify bufvec2d by retaining only the first column, with POPID, then swap clear to save memory
-	vector<string> PopIDvec;
-	for (i=0;i<bufvec2d.size();++i)
-		PopIDvec.push_back(bufvec2d[i][0]);
-	vector<vector<std::string> >().swap(bufvec2d); //clear bufvec2d
-
-	//break up vector into a 3d vector by population:  { { {pop1ind1elems},{pop1ind2elems},...}, { {pop2ind1elems},{pop2ind2elems},...} }
-	vector<vector<vector<int> > > ByPop3d;
-	for (i=0;i<bufvec2dint.size();++i)
-	{
-		//NewPopID = bufvec2d[i][0];  //access string in bufvec2d
-		NewPopID = PopIDvec[i];
-		IndivPerPop.push_back(NewPopID); //add the pop ID to a list to calc pop sizes later
-
-		if (NewPopID != OldPopID) //then create a new population in ByPop3D
+		unsigned int c = 0;
+		do //go thru the columns, the first is the population name
 		{
-			ByPop3d.resize(ByPop3d.size() + 1);
-			
-			//add the new population name to the AccessionNameList
-			FullAccessionNameList.push_back(NewPopID);
-		}
-		
-		//push row of integer elements on current line, onto last item of ByPop3d, which might be a new population as added just above
-		//remember that the first three columns are 0 in bufvec2dint, so will also be 0 in ByPop3d
-		ByPop3d[ByPop3d.size()-1].push_back(bufvec2dint[i]);
-		
-		OldPopID = NewPopID;
-	}
-	vector<vector<int> >().swap(bufvec2dint); //clear bufvec2dint, the integerized data is in ByPop3d
-
-	//stop the clock
-	time (&endm);
-	if (procid == 0) 
-	{
-		dif = difftime (endm,startm);
-		if (dif==1) cout << "    " << dif << " second.\n";	
-		else cout << "    " << dif << " seconds.\n";	
-	}
-
-/*	//print out ByPop3d
-	for (i=0;i<ByPop3d.size();++i)
-	{
-		cout << "Pop" << i << "\n";
-		for (j=0;j<ByPop3d[i].size();++j)
-		{
-			cout << " Ind" << j << "  ";
-			for (k=0;k<ByPop3d[i][j].size();++k)
+			int l = LocusOfColumn[c];
+			if (l < 0) continue;
+			if (n == 1 && !KeepAll && !all && *w > 0) //the quick way for the most common case
 			{
-				cout << ByPop3d[i][j][k] << ",";
+				unsigned char a = OneCharacter[(size_t)l*128 + *w];
+				if (a < 64) { Seen[l] |= 1ULL << a; continue; }
 			}
-			cout << "\n";
-		}
-	
-	}
-*/
-
-	if (procid == 0) cout << "  Condensing data...\n";
-	time (&startm);
-
-	//When Rarify=yes, information on allele frequencies must be retained so all alleles are
-	//placed into the AllAlleleByPopList (excluding -9999 missing data).  When Rarify=no, 
-	//all alleles are passaged through a set (AllAlleleByPopListSet) so that only unique 
-	//alleles end up in AllAlleleByPopList.
-	if (Rarify == "yes")
-	{
-		//resize AllAlleleByPopList
-		AllAlleleByPopList.resize(ByPop3d.size());//resize number of populations
-		for (i=0;i<AllAlleleByPopList.size();++i)
-		{
-			AllAlleleByPopList[i].resize(ColKeyToAllAlleleByPopList.size()); //resize number of loci
-		}
-		
-		//calculate size of AllAlleles
-		AllAlleles.reserve(row*AllColumnIDList.size());
-
-		//condense alleles by locus in AllAllelesByPopList, within each population
-		int AlleleIndex;
-		for (i=0;i<ByPop3d.size();++i) //go thru pops
-		{
-			for (j=0;j<ByPop3d[i].size();++j) //go thru indivs
+			uint64_t key = 0;
+			if (n <= 8) memcpy(&key, w, n);
+			else
 			{
-				for (k=0;k<ColKeyToAllAlleleByPopList.size();++k) //go through each locus
-				{
-					for (l=0;l<ColKeyToAllAlleleByPopList[k].size();++l) //assign columns to loci
-					{
-						AlleleIndex = ColKeyToAllAlleleByPopList[k][l];
-						int NewAllele = ByPop3d[i][j][AlleleIndex]; //get the allele in the specified column
-						AllAlleles.push_back(NewAllele); //add the allele to the list of all alleles, missing data included
-						if (NewAllele != -9999) //exclude missing data
-							AllAlleleByPopList[i][k].push_back(NewAllele); //add the allele to the set of unique alleles at locus k, pop i	
-					}
-				}
+				uint64_t& id = LongNames[std::string(w, n)];
+				if (id == 0) id = LongMark | LongNames.size();
+				key = id;
 			}
-		}
+			if (key == Missing) { if (KeepAll) codes[c] = -9999; continue; }
+			vector<uint64_t>& known = AllelesEncountered[l];
+			unsigned int a = 0;
+			while (a<known.size() && known[a] != key) ++a;
+			if (a == known.size()) known.push_back(key);
+			if (n == 1 && *w > 0 && a < 64) OneCharacter[(size_t)l*128 + *w] = a;
+			if (KeepAll) codes[c] = a;
+			if (all) pop[l].push_back(a);
+			else if (a<64) Seen[l] |= 1ULL << a;
+			else pop[l].push_back(a);
+		} while (++c<ncol && NextWord(q, end, w, n));
 		
- 		//stop the clock on Condensing data...
-		time (&endm);
-		if (procid == 0) 
+		if (c<ncol)
 		{
-			dif = difftime (endm,startm);
-			if (dif==1) cout << "    " << dif << " second.\n";	
-			else cout << "    " << dif << " seconds.\n";	
+			stringstream e; e << "Accession " << OldPopID << " has a row with " << c << " columns in the dat file, the var file needs " << ncol << ".";
+			Error = e.str();
+			return 1;
 		}
+		if (KeepAll) for (unsigned int k=0;k<NumLoci;++k) for (unsigned int j=0;j<ColKeyToAllAlleleByPopList[k].size();++j) AllAlleles.push_back(codes[ColKeyToAllAlleleByPopList[k][j]]);
 	}
-	else if (Rarify == "no")
-	{
-		//resize AllAlleleByPopListSet
-		AllAlleleByPopListSet.resize(ByPop3d.size());//resize number of populations
-		for (i=0;i<AllAlleleByPopListSet.size();++i)
-		{
-			AllAlleleByPopListSet[i].resize(ColKeyToAllAlleleByPopList.size()); //resize number of loci
-																		   //the index in ColKey is the locus index in AllAllelesByPopList level 2
-																		   //the value of ColKey is the index of the allele in ByPop3d level 3
-		}
-		
-		//calculate size of AllAlleles
-		AllAlleles.reserve(row*AllColumnIDList.size());
-
-		//condense alleles by locus in AllAllelesByPopListSet, within each population
-		int AlleleIndex;
-		for (i=0;i<ByPop3d.size();++i) //go thru pops
-		{
-			for (j=0;j<ByPop3d[i].size();++j) //go thru indivs
-			{
-				for (k=0;k<ColKeyToAllAlleleByPopList.size();++k) //go through each locus
-				{
-					for (l=0;l<ColKeyToAllAlleleByPopList[k].size();++l) //assign columns to loci
-					{
-						AlleleIndex = ColKeyToAllAlleleByPopList[k][l];
-						int NewAllele = ByPop3d[i][j][AlleleIndex]; //get the allele in the specified column
-						AllAlleles.push_back(NewAllele); //add the allele to the list of all alleles, missing data included
-						if (NewAllele != -9999) //exclude missing data
-							AllAlleleByPopListSet[i][k].insert(NewAllele); //add the allele to the set of unique alleles at locus k, pop i	
-					}
-				}
-			}
-		}
-	
-		//stop the clock on Condensing data...
-		time (&endm);
-		if (procid == 0) 
-		{
-			dif = difftime (endm,startm);
-			if (dif==1) cout << "    " << dif << " second.\n";	
-			else cout << "    " << dif << " seconds.\n";	
-		}
-		
-		//start the clock on Converting...
-		time_t startd,endd;
-		if (procid == 0) 
-		{
-			cout << "  Converting data structures...\n";
-			time (&startd);
-		}
-
-		//resize AllAlleleByPopList
-		AllAlleleByPopList.resize(ByPop3d.size());//resize number of populations
-		for (i=0;i<AllAlleleByPopList.size();++i)
-		{
-			AllAlleleByPopList[i].resize(ColKeyToAllAlleleByPopList.size()); //resize number of loci
-		}
-		//convert set to vector for further processing
-		for (i=0;i<AllAlleleByPopList.size();++i)
-		{
-			for (j=0;j<AllAlleleByPopList[i].size();++j)
-			{
-				vector<int> ttvec(AllAlleleByPopListSet[i][j].begin(), AllAlleleByPopListSet[i][j].end()); //use constructor to convert set to vector	
-				AllAlleleByPopList[i][j] = ttvec;
-			}
-		}
-		vector<vector<set<int> > >().swap(AllAlleleByPopListSet); //clear variable, no longer needed
-	
-		//stop the clock on Converting...
-		if (procid == 0) 
-		{
-			time (&endd);
-			dif = difftime (endd,startd);
-			if (dif==1) cout << "    " << dif << " second.\n";	
-			else cout << "    " << dif << " seconds.\n";	
-		}
-	}
-	
-	vector<vector<vector<int> > >().swap(ByPop3d); //clear ByPop3d
-			
 	return 0;
 }
 
-vector<unsigned int> Mysss(vector<vector<vector<int> > > AlleleByPopList)
+vector<unsigned int> Mysss(const vector<vector<vector<int> > >& AlleleByPopList)
 {
 	vector<unsigned int> sss;
 	unsigned int s;
@@ -537,27 +295,18 @@ vector<unsigned int> Mysss(vector<vector<vector<int> > > AlleleByPopList)
 }
 
 //returns maximum number of alleles possible at each locus for active and target
-vector<int> MyGetMaxs(vector<vector<vector<int> > > ActiveAlleleByPopList, std::mt19937_64& rng)
+vector<int> MyGetMaxs(const vector<vector<vector<int> > >& AlleleByPopList)
 {
-	unsigned int i, j, k;
-	vector<int> ActiveMaxAllelesList;
-	set<int> NewSet;
-
-	//determine unique alleles at each locus using a set
-	for (i=0;i<ActiveAlleleByPopList[0].size();++i)
+	vector<int> MaxAllelesList;
+	vector<int> v;
+	for (unsigned int i=0;i<AlleleByPopList[0].size();++i)
 	{
-		NewSet.clear();
-		//traverse the locus 'column' of the 3d grid, get locus i for population j
-		for (j=0;j<ActiveAlleleByPopList.size();j++)
-		{
-			for (k=0;k<ActiveAlleleByPopList[j][i].size();++k)
-			{
-				NewSet.insert(ActiveAlleleByPopList[j][i][k]);	//place alleles into set to eliminate redundancies
-			}
-		}
-		ActiveMaxAllelesList.push_back(NewSet.size()); //the set size after adding all populations for locus i is the maximum number of alleles
+		v.clear();
+		for (unsigned int j=0;j<AlleleByPopList.size();j++) v.insert(v.end(), AlleleByPopList[j][i].begin(), AlleleByPopList[j][i].end());
+		std::sort(v.begin(), v.end());
+		MaxAllelesList.push_back(std::unique(v.begin(), v.end()) - v.begin());
 	}
-	return ActiveMaxAllelesList;
+	return MaxAllelesList;
 }
 
 vector<int> MySubSampleData(vector<int> bb, unsigned int s, std::mt19937_64& rng)
@@ -575,51 +324,36 @@ vector<int> MySubSampleData(vector<int> bb, unsigned int s, std::mt19937_64& rng
 	return aa;
 }
 
-//subsamples Active(Target)AlleleByPopList, reducing to smallest non-zero sample size
-vector<vector<vector<int> > > MyRarifyData(vector<vector<vector<int> > > AlleleByPopList, int procid, vector<unsigned int> sv, std::mt19937_64& rng)
+//subsamples Active(Target)AlleleByPopList, reducing to smallest non-zero sample size.  Done by the master, the result is passed on by BcastBits.
+void MyRarifyData(vector<vector<vector<int> > >& AlleleByPopList, const vector<unsigned int>& sv, std::mt19937_64& rng)
 {
-	//create receive vector, of same size as Active(Target)AlleleByPopList
-	vector<vector<vector<int> > > recvec(AlleleByPopList.size()); //size only the first level
-	vector<int> aa; //will hold MPI_Bcast'ed rarefied allele vector<int>
-	unsigned long long f;
-	
-	//rarify each Pop x locus x allele vector independently, to make MPI_Bcast easier
 	for (unsigned int i=0;i<AlleleByPopList.size();++i)
-	{
 		for (unsigned int j=0;j<AlleleByPopList[0].size();++j)
-		{
-			f=0; //vector<int> size
-			if (procid == 0)
-			{
-				aa = MySubSampleData(AlleleByPopList[i][j], sv[j], rng);
-				f = (unsigned long long)aa.size();
-			}
-			
-			
-			//MPI_Bcast rarefied allele vector<int> size, source rank=0
-			MPI_Bcast(&f, 1, MPI_UNSIGNED_LONG_LONG, 0, MPI_COMM_WORLD);
-			MPI_Barrier(MPI_COMM_WORLD);
+			AlleleByPopList[i][j] = MySubSampleData(AlleleByPopList[i][j], sv[j], rng);
+}
 
-			//resize the receiving vector for all other procids
-			if (procid != 0) aa.resize(f);
-
-			
-			//MPI_Bcast allele vector<int> content
-			MPI_Bcast(&aa[0], f, MPI_INT, 0, MPI_COMM_WORLD);
-			MPI_Barrier(MPI_COMM_WORLD);
-
-			//printf("i=%d j=%d rank=%02d f=%d aasize=%d\n", i, j, procid, f, aa.size());
-			
-			//add vector<int> onto recvec
-			recvec[i].push_back(aa);				
-			vector<int>().swap(aa); //clear aa
-		}
+//stops all processes if the master has found an error.  The others sleep until the master gets here, otherwise they would
+//use its processor while they wait.
+void Check(int procid, std::string Error)
+{
+	int n = Error.size();
+	if (procid == 0)
+	{
+		int nprocs; MPI_Comm_size(MPI_COMM_WORLD, &nprocs);
+		for (int i=1;i<nprocs;++i) MPI_Send(&n, 1, MPI_INT, i, 0, MPI_COMM_WORLD);
 	}
-	//copy recvec to ActiveAlleleByPopList
-	AlleleByPopList = recvec;
-	vector<vector<vector<int> > >().swap(recvec); //clear recvec
-	
-	return AlleleByPopList;
+	else
+	{
+		int ready = 0;
+		while (true)
+		{
+			MPI_Iprobe(0, 0, MPI_COMM_WORLD, &ready, MPI_STATUS_IGNORE);
+			if (ready) break;
+			usleep(1000);
+		}
+		MPI_Recv(&n, 1, MPI_INT, 0, 0, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+	}
+	if (n>0) Quit(procid, Error);
 }
 
 bool fileExists(const char *fileName)
@@ -812,7 +546,6 @@ int main( int argc, char* argv[] )
 
 	//declare variables
 	unsigned int i, j;
-	int b;
 	string DoM = "no"; //switch to perform M+ optimization
 	string Rarify = "no"; //switch to use rarefaction to correct allele count for sample size differences
 	string Kernel = "no"; //switch to include a mandatory set in the core
@@ -963,36 +696,13 @@ int main( int argc, char* argv[] )
 	//DETERMINE MACHINE CONFIGURATIION
 	int ncpu = sysconf( _SC_NPROCESSORS_ONLN );
 
-	//PROCESS INPUT DATA
+	//PROCESS INPUT DATA.  The master reads the files, the other processes get only what the search needs (one bit per allele and accession).
 	
 	//start the clock
 	time_t starti,endi;
 	time (&starti);
-
-	//***MPI: MASTER 0 READS THE VAR FILE, BROADCASTS TO ALL PROCS
-	//read the file into a buffer using fread, pass it to other procs using MPI_Bcast
-	unsigned long long f = 0; //var (and later, dat) file size
-	
-	if (procid == 0)
-	{
-		f = (unsigned long long)filesize(VarFilePath); 
-		f = f + 1; //increase by 1 to accomodate \0 string terminator
-	}
-			
-	MPI_Bcast(&f, 1, MPI_UNSIGNED_LONG_LONG, 0, MPI_COMM_WORLD); //broadcast file size to all procs
-	MPI_Barrier(MPI_COMM_WORLD);
-	char * VarFileBuffer = (char*)malloc(f); //initialize and size the data structure to hold contents of var file
-
-	if (procid == 0)
-	{
-		char * d = MyBigRead(VarFilePath);
-		strcpy(VarFileBuffer, d); //convert the char* to a char array, presized from prior MPI_Bcast
-		free(d);
-	}
-	
-	MPI_Bcast(&VarFileBuffer[0], f, MPI_CHAR, 0, MPI_COMM_WORLD); //broadcast the var file contents to all procs
-	MPI_Barrier(MPI_COMM_WORLD);
-
+	double dif = 0;
+	std::string Error;
 
 	//.var file
 	vector<int> AllColumnIDList;
@@ -1006,8 +716,14 @@ int main( int argc, char* argv[] )
 	vector<int> PloidyList;
 	vector<std::string> UniqLociNamesList;
 
-	MyProcessVarFile(VarFileBuffer, AllColumnIDList, AllLociNameList, ActiveColumnIDList, ActiveLociNameList, TargetColumnIDList, TargetLociNameList, ColKeyToAllAlleleByPopList, ReferenceOrTargetKey, PloidyList, UniqLociNamesList ); 
-	//all but first variable above are updated as references in MyProcessVarFile
+	if (procid == 0)
+	{
+		char * d = MyBigRead(VarFilePath);
+		MyProcessVarFile(d, AllColumnIDList, AllLociNameList, ActiveColumnIDList, ActiveLociNameList, TargetColumnIDList, TargetLociNameList, ColKeyToAllAlleleByPopList, ReferenceOrTargetKey, PloidyList, UniqLociNamesList, Error); 
+		//all but first variable above are updated as references in MyProcessVarFile
+		free(d);
+	}
+	Check(procid, Error);
 
 	//***MPI: MASTER 0 PRINTS OUT LOCUS SPECS***
 	if ( procid == 0 ) 
@@ -1020,10 +736,9 @@ int main( int argc, char* argv[] )
 		else
 		{
 			cout << "\nActive Locus	Column\n";
-			for (i=0; i < ActiveColumnIDList.size(); i++)
-			{
-				cout << ActiveLociNameList[i] << "\t" << (ActiveColumnIDList[i] + 1) << "\n";
-			}
+			std::string all;
+			for (i=0; i < ActiveColumnIDList.size(); i++) all += ActiveLociNameList[i] + "\t" + std::to_string(ActiveColumnIDList[i] + 1) + "\n";
+			cout << all;
 		}
 
 		//Print out TargetColumnIDList and TargetLociNameList
@@ -1034,10 +749,9 @@ int main( int argc, char* argv[] )
 		else
 		{
 			cout << "\nTarget Locus	Column\n";
-			for (i=0; i < TargetColumnIDList.size(); i++)
-			{
-				cout << TargetLociNameList[i] << "\t" << (TargetColumnIDList[i] + 1) << "\n";
-			}
+			std::string all;
+			for (i=0; i < TargetColumnIDList.size(); i++) all += TargetLociNameList[i] + "\t" + std::to_string(TargetColumnIDList[i] + 1) + "\n";
+			cout << all;
 		}
 
 		//process .dat file
@@ -1045,128 +759,27 @@ int main( int argc, char* argv[] )
 	}
 
 
-	//***MPI: MASTER 0 READS THE DAT FILE, BROADCASTS TO ALL PROCS
-	//read the whole file into a buffer using fread, pass it to other procs using MPI_Bcast
-	f=0; //dat file size
-	
-	if (procid == 0)
-	{
-		f = (unsigned long long)filesize(DatFilePath); 
-		f = f + 1; //increase by 1 to accomodate \0 string terminator
-	}
-			
-	MPI_Bcast(&f, 1, MPI_UNSIGNED_LONG_LONG, 0, MPI_COMM_WORLD); //broadcast file size to all procs
-	MPI_Barrier(MPI_COMM_WORLD);
-	char * DatFileBuffer = (char*)malloc(f); //initialize and size the data structure to hold contents of dat file
-
+	//***MPI: MASTER 0 READS THE DAT FILE***
+	vector<std::string> FullAccessionNameList;
+	vector<int> PopSizes; //synchronized with FullAccessionNameList
+	vector<int> AllAlleles;
+	unsigned int NumRows = 0;
+	vector<vector<vector<int> > > ActiveAlleleByPopList; //structure of this 3D vector is:
+	vector<vector<vector<int> > > TargetAlleleByPopList; // { { {pop1,loc1 alleles},{pop1,loc2 alleles},...}, { {pop2,loc1 alleles},{pop2,loc2 alleles},...} }
 	if (procid == 0)
 	{
 		char * d = MyBigRead(DatFilePath);
-		strcpy(DatFileBuffer, d); //convert the char* to a char array, presized from prior MPI_Bcast
+		vector<vector<vector<int> > > AllAlleleByPopList;
+		MyProcessDatFile(d, AllColumnIDList, ColKeyToAllAlleleByPopList, AllAlleleByPopList, FullAccessionNameList, PopSizes, AllAlleles, NumRows, Ideal == "yes", Rarify, Error);
 		free(d);
+		if (Error.empty()) MyReduceToRef(AllAlleleByPopList, ReferenceOrTargetKey, ActiveAlleleByPopList, TargetAlleleByPopList); //latter 2 variables updated as reference
 	}
-	
-	MPI_Bcast(&DatFileBuffer[0], f, MPI_CHAR, 0, MPI_COMM_WORLD); //broadcast the dat file contents to all procs
-	MPI_Barrier(MPI_COMM_WORLD);
- 
-
-	//***MPI: ALL PROCESSORS PROCESS .DAT FILE***
-	vector<std::string> FullAccessionNameList;
-	vector<std::string> IndivPerPop;
-	vector<int> AllAlleles;
-	
-	vector<vector<vector<int> > > AllAlleleByPopList; //structure of this 3D vector is:
-	//vector<vector<vector<int> > > AllAlleleByPopList( AllAlleleByPopListSet.size(), vector<vector<int> >(UniqLociNamesList.size()) ); //structure of this 3D vector is:
-	// { { {pop1,loc1 alleles},{pop1,loc2 alleles},...}, { {pop2,loc1 alleles},{pop2,loc2 alleles},...} } }
-	
-	//Process the dat file
-	MyProcessDatFileIII(DatFileBuffer, procid, AllColumnIDList, ColKeyToAllAlleleByPopList, AllAlleleByPopList, FullAccessionNameList, IndivPerPop, AllAlleles, Rarify);
-	//AllAlleleByPopList, FullAccessionNameList, IndivPerPop, AllAlleles updated by reference
-	
-	time_t startd,endd;
-	double dif = difftime (endd,startd);
-	if (procid == 0) 
-	{
-		cout << "  Separating reference and target loci...\n";
-		time (&startd);
-	}
-
-	//sort AllAlleleByPopList into reference and target loci lists
-	vector<vector<vector<int> > > ActiveAlleleByPopList; 
-	vector<vector<vector<int> > > TargetAlleleByPopList; 
-	MyReduceToRef(AllAlleleByPopList, ReferenceOrTargetKey, ActiveAlleleByPopList, TargetAlleleByPopList); //latter 2 variables updated as reference
-
-	/*
-		//Print out alleles from AllAlleleByPopList
-		if (procid == 0) 
-		{
-			vector<int> si;
-			for (i=0;i<AllAlleleByPopList.size() ;i++)
-			{
-				cout << "Population " << FullAccessionNameList[i] << "\n";
-				for (j=0;j<AllAlleleByPopList[i].size();j++)
-				{
-					cout << "  Locus " << j << "\n    ";
-					cout << "  AllAlleleByPopList[" << i << "][" << j << "].size()=" << AllAlleleByPopList[i][j].size() << "\n";
-					si = AllAlleleByPopList[i][j];
-					for (std::vector<int>::iterator it=si.begin(); it!=si.end(); ++it)
-						cout << *it << ",";
-					cout << "\n";
-				}
-			}
-		}
-			
-		//Print out FullAccessionNameList
-		cout << "\n\nPopulation names\n";
-		for (unsigned int i=0; i<FullAccessionNameList.size();i++) cout << FullAccessionNameList[i] << "\n";
-		
-		//Print out lists of unique reference alleles from ActiveAlleleByPopList
-		cout << "ActiveAlleleByPopList:\n";
-		for (unsigned int i=0; i<ActiveAlleleByPopList.size() ;i++)
-		{
-			cout << "Population " << i << "\n";
-			for (unsigned int j=0;j<ActiveAlleleByPopList[i].size();j++)
-			{
-				cout << "Locus " << j << "\n";
-				for (unsigned int k=0;k<ActiveAlleleByPopList[i][j].size();k++)
-				{
-					cout << ActiveAlleleByPopList[i][j][k] << ",";
-				}
-				cout << "\n";
-			}
-		
-		}
-		
-		//Print out lists of unique target alleles from TargetAlleleByPopList
-		cout << "TargetAlleleByPopList:\n";
-		for (unsigned int i=0; i<TargetAlleleByPopList.size() ;i++)
-		{
-			cout << "Population " << i << "\n";
-			for (unsigned int j=0;j<TargetAlleleByPopList[i].size();j++)
-			{
-				cout << "Locus " << j << "\n";
-				for (unsigned int k=0;k<TargetAlleleByPopList[i][j].size();k++)
-				{
-					cout << TargetAlleleByPopList[i][j][k] << ",";
-				}
-				cout << "\n";
-			}
-		}
-	*/	
-
-	vector<vector<vector<int> > >().swap(AllAlleleByPopList); //clear variable, no longer needed
-
-	if (procid == 0) 
-	{
-		time (&endd);
-		double dif = difftime (endd,startd);
-		if (dif==1) cout << "    " << dif << " second.\n";	
-		else cout << "    " << dif << " seconds.\n";	
-	}
+	Check(procid, Error);
 
 	//CALCULATE SOME USEFUL VARIABLES
 	//get total number of accessions
 	unsigned int NumberOfAccessions = ActiveAlleleByPopList.size();
+	MPI_Bcast(&NumberOfAccessions, 1, MPI_UNSIGNED, 0, MPI_COMM_WORLD);
 	
 	//catch a possible error in the command line
 	if (DoM == "yes")
@@ -1178,24 +791,6 @@ int main( int argc, char* argv[] )
 		}
 	}
 
-	//get number of loci
-	int NumLoci = ActiveAlleleByPopList[1].size();
-	
-	//calculate population sizes
-	vector<int> PopSizes;
-	for (i=0;i<FullAccessionNameList.size();++i)
-	{
-		bf = FullAccessionNameList[i];
-		b = std::count (IndivPerPop.begin(), IndivPerPop.end(), bf);
-		PopSizes.push_back(b); //synchronized with FullAccessionNameList
-	}
-	
-	if (procid == 0) 
-	{
-		cout << "  Calculating run specific parameters...\n";
-		time (&startd);
-	}
-
 	vector<Alfreq> AlleleFrequencies; //used only by A*, which runs on the master
 	if (Ideal == "yes" && procid == 0)
 	{
@@ -1204,7 +799,7 @@ int main( int argc, char* argv[] )
 	vector<int>().swap(AllAlleles); //clear variable, no longer needed
 	
 	//2. put AllRefAlleles into a 2d vector, samples are rows
-	vector<vector<int> > RefAllelesIntoRows(IndivPerPop.size(), vector<int> ( ActiveLociNameList.size() ));
+	vector<vector<int> > RefAllelesIntoRows(NumRows, vector<int> ( ActiveLociNameList.size() ));
 	MyMakeRefAllelesIntoRows(AllRefAlleles, ActiveLociNameList, RefAllelesIntoRows);
 	vector<int>().swap(AllRefAlleles); //clear variable, no longer needed
 
@@ -1219,17 +814,6 @@ int main( int argc, char* argv[] )
 	}
 	vector<int>().swap(AllAlleles);
 	
-	if (procid == 0) 
-	{
-		time (&endd);
-		double dif = difftime (endd,startd);
-		if (dif==1) cout << "    " << dif << " second.\n";	
-		else cout << "    " << dif << " seconds.\n";	
-
-		cout << "  Finalizing data structures...\n";
-		time (&startd);
-	}
-
 	/*	
 		//print out structs containing allele frequencies
 		Alfreq laf;
@@ -1255,26 +839,21 @@ int main( int argc, char* argv[] )
 	for (i=0;i<NumberOfAccessions;i++) AccessionNameList.push_back (i);
 	//make a similar list for only those accessions contained in the kernel
 	vector<int> KernelAccessionIndex;
-	int breaker;//contains a switch value to exit the inner loop
-	if (Kernel == "yes") 
+	if (procid == 0 && Kernel == "yes") 
 	{
-		for (i=0;i<KernelAccessionList.size();i++)
+		for (i=0;i<KernelAccessionList.size() && Error.empty();i++)
 		{
-			breaker = 0;
-			for (j=0;j<FullAccessionNameList.size();j++)
-			{
-				//find the name in the KernelAccessionList in the FullAccessionNameList
-				if (FullAccessionNameList[j] == KernelAccessionList[i])
-				{
-					//add the index value in the coordinated AccessionNameList to the KernelAccessionIndex
-					KernelAccessionIndex.push_back(AccessionNameList[j]);
-					breaker = 1;
-				}
-				if (breaker == 1) break;
-			}
-			if (breaker == 0) Quit(procid, "Kernel accession \"" + KernelAccessionList[i] + "\" is not in the dat file.");
+			//find the name in the KernelAccessionList in the FullAccessionNameList
+			j = std::find(FullAccessionNameList.begin(), FullAccessionNameList.end(), KernelAccessionList[i]) - FullAccessionNameList.begin();
+			if (j<FullAccessionNameList.size()) KernelAccessionIndex.push_back(AccessionNameList[j]);
+			else Error = "Kernel accession \"" + KernelAccessionList[i] + "\" is not in the dat file.";
 		}
 	}
+	Check(procid, Error);
+	int nk = KernelAccessionIndex.size();
+	MPI_Bcast(&nk, 1, MPI_INT, 0, MPI_COMM_WORLD);
+	KernelAccessionIndex.resize(nk);
+	if (nk>0) MPI_Bcast(&KernelAccessionIndex[0], nk, MPI_INT, 0, MPI_COMM_WORLD);
 	//reverse sort KernelAccessionIndex, necessary later
 	std::sort(KernelAccessionIndex.begin(), KernelAccessionIndex.end(), std::greater<int>());
 
@@ -1284,108 +863,35 @@ int main( int argc, char* argv[] )
 	std::mt19937_64 rng(seed*(procid+1));    // random-number engine used (Mersenne-Twister in this case), seeded with time*procid
 
 	//get maximum number of alleles possible at each locus for active and target
-	vector<unsigned int> sss;  //sss is a vector holding the smallest non-zero sample size for each Active locus, only relevant to Rarify=yes
-	vector<unsigned int> sst;  //sst is a vector holding the smallest non-zero sample size for each Target locus, only relevant to Rarify=yes
 	vector<int> ActiveMaxAllelesList, TargetMaxAllelesList;
-	sss = Mysss(ActiveAlleleByPopList);
-	sst = Mysss(TargetAlleleByPopList);
-	ActiveMaxAllelesList = MyGetMaxs(ActiveAlleleByPopList, rng);
-	TargetMaxAllelesList = MyGetMaxs(TargetAlleleByPopList, rng);
-
-	/*
-		//Print out alleles from TargetAlleleByPopList
-		if (procid == 1) 
-		{
-			vector<int> si;
-			for (i=0;i<TargetAlleleByPopList.size() ;i++)
-			{
-				cout << "PrePopulation " << FullAccessionNameList[i] << "\n";
-				for (j=0;j<TargetAlleleByPopList[i].size();j++)
-				{
-					cout << "PreLocus " << j << ", ";
-					cout << "TargetAlleleByPopList[" << i << "][" << j << "].size()=" << TargetAlleleByPopList[i][j].size() << ", ";
-					si = TargetAlleleByPopList[i][j];
-					for (std::vector<int>::iterator it=si.begin(); it!=si.end(); ++it)
-						cout << *it << ",";
-					cout << "\n";
-				}
-			}
-		}
-	*/
-
-	//***MPI: MASTER 0 RARIFIES THE DATA, BROADCASTS TO ALL PROCS
-	//If Rarify="yes", reduce the Active(Target)AlleleByPopList to the smallest non-zero sample size for each locus
-	//This is the rarification step. It is performed by master node then passed to other procids 
-	//using MPI_Bcast so that the same rarefied data set is used by all procs.
-	if (Rarify == "yes")
+	AlleleBits ActiveBits, TargetBits;
+	if (procid == 0)
 	{
-		if (procid == 0) cout << "    Rarefaction...\n";
-		
-		//subsample the Active(Target)MaxAllelesList
-		ActiveAlleleByPopList = MyRarifyData(ActiveAlleleByPopList, procid, sss, rng);
-		TargetAlleleByPopList = MyRarifyData(TargetAlleleByPopList, procid, sst, rng);
-
-		//test whether all smallest sample sizes are zero for ActiveAlleleByPopList after rarefaction
-		MPI_Barrier(MPI_COMM_WORLD);
-		bool zerovec = std::any_of(sss.begin(), sss.end(), [](unsigned int i) { return i==0; });
-		if (zerovec)
+		//If Rarify="yes", reduce the Active(Target)AlleleByPopList to the smallest non-zero sample size for each locus
+		if (Rarify == "yes")
 		{
-			if ( procid == 0 ) cout << "\nERROR:  Some sample sizes = 0 after rarefaction.  Remove loci with missing data for all members of an accession.  Quitting...\n\n"; 
-			exit (EXIT_FAILURE); //master0 reports above, everybody quits here
+			cout << "    Rarefaction...\n";
+			vector<unsigned int> sss = Mysss(ActiveAlleleByPopList); //smallest non-zero sample size for each Active locus
+			vector<unsigned int> sst = Mysss(TargetAlleleByPopList); //the same for each Target locus
+			MyRarifyData(ActiveAlleleByPopList, sss, rng);
+			MyRarifyData(TargetAlleleByPopList, sst, rng);
+			if (std::find(sss.begin(), sss.end(), 0u) != sss.end()) Error = "Some sample sizes = 0 after rarefaction.  Remove loci with missing data for all members of an accession.";
 		}
-		
-		//recalculate Active(Target)MaxAllelesList
-		ActiveMaxAllelesList = MyGetMaxs(ActiveAlleleByPopList, rng);
-		TargetMaxAllelesList = MyGetMaxs(TargetAlleleByPopList, rng);
+		ActiveMaxAllelesList = MyGetMaxs(ActiveAlleleByPopList);
+		TargetMaxAllelesList = MyGetMaxs(TargetAlleleByPopList);
+		if (Error.empty() && std::find(ActiveMaxAllelesList.begin(), ActiveMaxAllelesList.end(), 0) != ActiveMaxAllelesList.end()) Error = "A reference locus has no data in any accession.  Remove it from the var file (or give it type 0).";
+		if (Error.empty() && std::find(TargetMaxAllelesList.begin(), TargetMaxAllelesList.end(), 0) != TargetMaxAllelesList.end()) Error = "A target locus has no data in any accession.  Remove it from the var file (or give it type 0).";
 	}
-	
-	/*
-		//Print out alleles from ActiveAlleleByPopList
-		if (procid == 1) 
-		{
-			vector<int> si;
-			for (i=0;i<ActiveAlleleByPopList.size() ;i++)
-			{
-				cout << "PostPopulation " << FullAccessionNameList[i] << "\n";
-				for (j=0;j<ActiveAlleleByPopList[i].size();j++)
-				{
-					cout << "PostLocus " << j << ", ";
-					cout << "ActiveAlleleByPopList[" << i << "][" << j << "].size()=" << ActiveAlleleByPopList[i][j].size() << ", ";
-					si = ActiveAlleleByPopList[i][j];
-					for (std::vector<int>::iterator it=si.begin(); it!=si.end(); ++it)
-						cout << *it << ",";
-					cout << "\n";
-				}
-			}
-			//print out smallest sample size
-			for (unsigned int i=0;i<sss.size();++i) cout << sss[i] << ",";
-			cout << "\n";
-		}
-	
-		//print the *MaxAllelesList
-		for (unsigned int i=0;i<ActiveMaxAllelesList.size();++i)
-		{
-			cout << "ActiveMaxAllelesList[" << i << "]=" << ActiveMaxAllelesList[i] << "\n";
-		}
-		for (unsigned int i=0;i<TargetMaxAllelesList.size();++i)
-		{
-			cout << "TargetMaxAllelesList[" << i << "]=" << TargetMaxAllelesList[i] << "\n";
-		}
-	*/	
-	
-	for (i=0;i<ActiveMaxAllelesList.size();++i) if (ActiveMaxAllelesList[i] == 0) Quit(procid, "A reference locus has no data in any accession.  Remove it from the var file (or give it type 0).");
-	for (i=0;i<TargetMaxAllelesList.size();++i) if (TargetMaxAllelesList[i] == 0) Quit(procid, "A target locus has no data in any accession.  Remove it from the var file (or give it type 0).");
-
-	//clean up a little
-	vector<unsigned int>().swap(sss);
-	vector<unsigned int>().swap(sst);	
-
-	if (procid == 0) 
+	Check(procid, Error);
+	if (DoM == "yes")
 	{
-		time (&endd);
-		double dif = difftime (endd,startd);
-		if (dif==1) cout << "    " << dif << " second.\n";	
-		else cout << "    " << dif << " seconds.\n";	
+		if (procid == 0)
+		{
+			MakeBits(ActiveAlleleByPopList, ActiveMaxAllelesList, ActiveBits);
+			MakeBits(TargetAlleleByPopList, TargetMaxAllelesList, TargetBits);
+		}
+		BcastBits(ActiveBits);
+		BcastBits(TargetBits);
 	}
 
 	//stop the clock
@@ -1403,8 +909,8 @@ int main( int argc, char* argv[] )
 		else
 			cout << "Input files processed.  Elapsed time = "<< dif << " seconds.\n\n";
 		
-			cout << "Number of accessions = " << NumberOfAccessions << ", Number of reference loci = " << NumLoci 
-			<< "\n  Number of target loci = "<< TargetAlleleByPopList[1].size();
+		cout << "Number of accessions = " << NumberOfAccessions << ", Number of reference loci = " << ActiveAlleleByPopList[0].size() 
+			<< "\n  Number of target loci = "<< TargetAlleleByPopList[0].size();
 		if (Kernel == "yes") cout << ", Number of kernel accessions = " << KernelAccessionList.size() << "\n\n";
 		else cout << "\n\n";
 	}
@@ -1466,10 +972,8 @@ int main( int argc, char* argv[] )
 		Kernel,
 		KernelAccessionIndex,
 		AccessionNameList,
-		ActiveAlleleByPopList,
-		TargetAlleleByPopList,
-		ActiveMaxAllelesList,
-		TargetMaxAllelesList,
+		ActiveBits,
+		TargetBits,
 		FullAccessionNameList
 		);
 		

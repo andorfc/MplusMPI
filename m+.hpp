@@ -12,6 +12,7 @@
 #include <random>
 #include <set>
 #include <string>
+#include <cstdint>
 #include <cstring>
 #include <sstream>
 #include <time.h>
@@ -27,6 +28,16 @@ struct Alfreq //contains allele frequencies for all alleles at one locus
 	std::string locusname;
 	vector<int> allelenames;
 	vector<double> frequencies;
+};
+
+struct AlleleBits //which alleles each accession has, one bit per allele.  Loci with the same number of alleles are stored next to each other.
+{
+	int accessions, loci, words; //words = 64 bit words per accession
+	vector<int> MaxAlleles; //number of alleles at each locus, in the order of the var file
+	vector<int> start; //first bit of each locus
+	vector<int> ClassMax, ClassWords; //for each number of alleles: the number, and the word after its last one
+	vector<uint64_t> bits; //accession after accession
+	const uint64_t* of(int a) const { return bits.data() + (size_t)a*words; }
 };
 
 /***************CLASSES*****************/
@@ -144,6 +155,8 @@ int aStar
 		int parallelism_enabled,
 		time_t start1
 	);
+void MakeBits(const vector<vector<vector<int> > >& AlleleByPopList, const vector<int>& MaxAllelesList, AlleleBits& B);
+void BcastBits(AlleleBits& B); //master 0 to all
 void mp
 	(
 		int MinCoreSize,
@@ -153,11 +166,9 @@ void mp
 		char* OutFilePath,
 		std::mt19937_64& rng,
 		std::string Kernel,
-		vector<int> KernelAccessionIndex,
-		vector<int> AccessionNameList,
-		vector<vector<vector<int> > > ActiveAlleleByPopList,
-		vector<vector<vector<int> > > TargetAlleleByPopList,
-		vector<int> ActiveMaxAllelesList,
-		vector<int> TargetMaxAllelesList,
-		vector<std::string> FullAccessionNameList
+		const vector<int>& KernelAccessionIndex,
+		const vector<int>& AccessionNameList,
+		const AlleleBits& Active,
+		const AlleleBits& Target,
+		const vector<std::string>& FullAccessionNameList
 	);	

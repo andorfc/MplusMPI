@@ -1,92 +1,154 @@
 #include "m+.hpp"
 
-int MyCalculateDiversity(vector<vector<vector<int> > > AlleleList, vector<int> ActiveMaxAllelesList, std::string Standardize, std::mt19937_64& rng, double& RandomActiveDiversity, double& AltRandomActiveDiversity)
+//The bit counts below are compiled for several kinds of processors where the compiler can do that.  The best one is chosen when the program starts.
+#if defined(__x86_64__) && defined(__linux__) && defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 8
+#define FASTCOUNT __attribute__((target_clones("arch=icelake-server","popcnt","default")))
+#else
+#define FASTCOUNT
+#endif
+
+//Alleles that count at one step of the search, as bits.  Few are left once the core is large, then only the words with such alleles are visited.
+struct Wanted
 {
-	/*AlleleList structure:
-		  Pop1..r
-			  locusarray1..n		*/
-	int CoreSize = AlleleList.size();
-	int NumLoci = AlleleList[0].size();
-	int i, j, M;
-	unsigned int k;
-	vector<int> Mlist(NumLoci);
-	set<int> AlleleSet;
-
-	if (NumLoci == 0)
+	vector<uint64_t> bits; //all words
+	vector<int> at; //words with wanted alleles
+	vector<int> end; //for each class of loci (AlleleBits::ClassMax) the end of its words in at
+	bool few;
+	
+	void find(const AlleleBits& B)
 	{
-		RandomActiveDiversity = -1; 
-		AltRandomActiveDiversity = -1;
-	}
-	else
-	{
-		//use set to eliminate redundancies
-		for (i=0;i<NumLoci;i++)
+		at.clear(); end.clear();
+		for (unsigned int k=0, i=0;k<B.ClassWords.size();++k)
 		{
-			//3. pass alleles from the same locus into a single set, for all populations in core, to remove redundancies
-			AlleleSet.clear(); //clear AlleleSet
-			for (j=0;j<CoreSize;j++)
+			for (;(int)i<B.ClassWords[k];++i) if (bits[i] != 0) at.push_back(i);
+			end.push_back(at.size());
+		}
+		few = at.size() < bits.size()/8;
+	}
+};
+
+FASTCOUNT static double CountAll(const uint64_t* a, const uint64_t* bits, const int* end, const int* ClassMax, int classes)
+{
+	double d = 0;
+	int i = 0;
+	for (int k=0;k<classes;++k)
+	{
+		long long n = 0;
+		int e = end[k];
+		for (;i<e;++i) n += __builtin_popcountll(a[i] & bits[i]);
+		d += (double)n / ClassMax[k];
+	}
+	return d;
+}
+
+FASTCOUNT static double CountFew(const uint64_t* a, const uint64_t* bits, const int* at, const int* end, const int* ClassMax, int classes)
+{
+	double d = 0;
+	int i = 0;
+	for (int k=0;k<classes;++k)
+	{
+		long long n = 0;
+		int e = end[k];
+		for (;i<e;++i) n += __builtin_popcountll(a[at[i]] & bits[at[i]]);
+		d += (double)n / ClassMax[k];
+	}
+	return d;
+}
+
+//number of wanted alleles that accession a has, each divided by the number of alleles at its locus
+static double WantedDiversity(const uint64_t* a, const Wanted& W, const AlleleBits& B)
+{
+	int classes = B.ClassMax.size();
+	if (W.few) return CountFew(a, W.bits.data(), W.at.data(), W.end.data(), B.ClassMax.data(), classes);
+	return CountAll(a, W.bits.data(), B.ClassWords.data(), B.ClassMax.data(), classes);
+}
+
+//Diversity of a set of accessions, from the alleles that they have together.  The terms are added in the order of the loci, so that
+//the result is the same number to the last digit whatever the storage.  Diversity is standardized (M+), AltDiversity the number of alleles (M).
+static void CalculateDiversity(const vector<uint64_t>& have, const AlleleBits& B, double& Diversity, double& AltDiversity)
+{
+	if (B.loci == 0) { Diversity = -1; AltDiversity = -1; return; }
+	double SADtemp = 0;
+	long long M = 0;
+	for (int i=0;i<B.loci;++i)
+	{
+		int from = B.start[i], left = B.MaxAlleles[i], n = 0;
+		while (left>0)
+		{
+			int shift = from & 63, take = std::min(left, 64 - shift);
+			uint64_t x = have[from >> 6] >> shift;
+			if (take<64) x &= (1ULL << take) - 1;
+			n += __builtin_popcountll(x);
+			from += take; left -= take;
+		}
+		SADtemp = SADtemp + ( (double) n / (double) B.MaxAlleles[i] );
+		M += n;
+	}
+	Diversity = SADtemp / B.loci;
+	AltDiversity = M;
+}
+
+//alleles held by the accessions together
+static void Combine(const vector<int>& Accessions, const AlleleBits& B, vector<uint64_t>& have)
+{
+	have.assign(B.words, 0);
+	for (unsigned int j=0;j<Accessions.size();++j)
+	{
+		const uint64_t* a = B.of(Accessions[j]);
+		for (int i=0;i<B.words;++i) have[i] |= a[i];
+	}
+}
+
+void MakeBits(const vector<vector<vector<int> > >& AlleleByPopList, const vector<int>& MaxAllelesList, AlleleBits& B)
+{
+	B.accessions = AlleleByPopList.size();
+	B.loci = MaxAllelesList.size();
+	B.MaxAlleles = MaxAllelesList;
+	B.start.assign(B.loci, 0);
+	B.ClassMax.clear(); B.ClassWords.clear();
+	vector<vector<int> > LociOfClass(B.loci == 0 ? 1 : 1 + *std::max_element(MaxAllelesList.begin(), MaxAllelesList.end()));
+	for (int i=0;i<B.loci;++i) LociOfClass[MaxAllelesList[i]].push_back(i);
+	B.words = 0;
+	for (unsigned int k=1;k<LociOfClass.size();++k)
+	{
+		if (LociOfClass[k].empty()) continue;
+		for (unsigned int i=0;i<LociOfClass[k].size();++i) B.start[LociOfClass[k][i]] = B.words*64 + i*k;
+		B.words += (LociOfClass[k].size()*k + 63) / 64;
+		B.ClassMax.push_back(k);
+		B.ClassWords.push_back(B.words);
+	}
+	B.bits.assign((size_t)B.accessions*B.words, 0);
+	vector<int> names;
+	for (int i=0;i<B.loci;++i)
+	{
+		names.clear(); //the different alleles at this locus. After rarefaction their numbers can have gaps
+		for (int j=0;j<B.accessions;++j) names.insert(names.end(), AlleleByPopList[j][i].begin(), AlleleByPopList[j][i].end());
+		std::sort(names.begin(), names.end());
+		names.erase(std::unique(names.begin(), names.end()), names.end());
+		for (int j=0;j<B.accessions;++j)
+		{
+			for (unsigned int k=0;k<AlleleByPopList[j][i].size();++k)
 			{
-				for (k=0;k<AlleleList[j][i].size();++k)
-				{
-					AlleleSet.insert(AlleleList[j][i][k]); //locus i for all population j
-				}
+				int bit = B.start[i] + (std::lower_bound(names.begin(), names.end(), AlleleByPopList[j][i][k]) - names.begin());
+				B.bits[(size_t)j*B.words + (bit >> 6)] |= 1ULL << (bit & 63);
 			}
-
-			if (AlleleSet.size() == 0) M=0;
-			else M=AlleleSet.size();
-			
-			Mlist[i] = M;
-		}
-
-		//5. standardize the M values to the maximum possible number of alleles at that locus, 
-		//and add them up to get final estimate of standardized allelic diversity in the core.
-		//Then divide by the number of loci to get a number that is comparable across data sets.
-		
-		//calculate the standardized allelic diversity
-		double SAD;
-		double SADtemp = 0; //SADtemp is the summed value of standardized M across all loci for a single subcore
-		for (i=0;i<NumLoci;i++)
-		{
-			SADtemp = SADtemp + ( (double) Mlist[i] / (double) ActiveMaxAllelesList[i] );
-		}
-		SAD = SADtemp / NumLoci;
-		
-		//calculate M by simply adding up the Mlist
-		M = 0;
-		for (k=0;k<Mlist.size();++k)
-		{
-			M = M + Mlist[k];
-		}
-		
-		/*
-				//print out the Mlist
-				for (unsigned int i=0;i<Mlist.size();++i)
-				{
-					if (Mlist[i] > ActiveMaxAllelesList[i])
-					{
-						cout << "Mlist[i] > ActiveMaxAllelesList[i]\n";
-						cout << "Mlist[" << i << "]=" << Mlist[i] << " MaxList[" << i << "]=" << ActiveMaxAllelesList[i] << " sss[" << i << "]=" << sss[i] << "\n";
-						cin.get();
-					}
-				}
-		*/
-
-		//6. Determine the way variables are updated so that the value for the desired optimality 
-		//criterion is RandomActiveDiversity, while the other is AltRandomActiveDiversity.  
-		//This way, the output can contain information on both M+ and M criteria, 
-		//although only one will be used for optimization.
-		if (Standardize == "yes")
-		{
-			RandomActiveDiversity = SAD;
-			AltRandomActiveDiversity = M;
-		}
-		else if (Standardize == "no")
-		{
-			RandomActiveDiversity = M;
-			AltRandomActiveDiversity = SAD;
 		}
 	}
-	return 0;
+}
+
+void BcastBits(AlleleBits& B)
+{
+	int n[4] = {B.accessions, B.loci, B.words, (int)B.ClassMax.size()};
+	MPI_Bcast(n, 4, MPI_INT, 0, MPI_COMM_WORLD);
+	B.accessions = n[0]; B.loci = n[1]; B.words = n[2];
+	B.MaxAlleles.resize(n[1]); B.start.resize(n[1]); B.ClassMax.resize(n[3]); B.ClassWords.resize(n[3]);
+	B.bits.resize((size_t)n[0]*n[2]);
+	if (n[1] == 0) return;
+	MPI_Bcast(&B.MaxAlleles[0], n[1], MPI_INT, 0, MPI_COMM_WORLD);
+	MPI_Bcast(&B.start[0], n[1], MPI_INT, 0, MPI_COMM_WORLD);
+	MPI_Bcast(&B.ClassMax[0], n[3], MPI_INT, 0, MPI_COMM_WORLD);
+	MPI_Bcast(&B.ClassWords[0], n[3], MPI_INT, 0, MPI_COMM_WORLD);
+	for (int i=0;i<n[0];++i) MPI_Bcast(&B.bits[(size_t)i*n[2]], n[2], MPI_UINT64_T, 0, MPI_COMM_WORLD); //by accession, a count must fit an int
 }
 
 void printProgBar( int percent)
@@ -110,19 +172,6 @@ void printProgBar( int percent)
   	std::cout<< percent << "% complete "<< std::flush;
 }
 
-// returns count of non-overlapping occurrences of 'sub' in 'str'
-int countSubstring(const std::string& str, const std::string& sub)
-{
-    if (sub.length() == 0) return 0;
-    int count = 0;
-    for (size_t offset = str.find(sub); offset != std::string::npos;
-	 offset = str.find(sub, offset + sub.length()))
-    {
-        ++count;
-    }
-    return count;
-}
-
 //M+	
 void mp(
 	int MinCoreSize,
@@ -132,568 +181,216 @@ void mp(
 	char* OutFilePath,
 	std::mt19937_64& rng,
 	std::string Kernel,
-	vector<int> KernelAccessionIndex,
-	vector<int> AccessionNameList,
-	vector<vector<vector<int> > > ActiveAlleleByPopList,
-	vector<vector<vector<int> > > TargetAlleleByPopList,
-	vector<int> ActiveMaxAllelesList,
-	vector<int> TargetMaxAllelesList,
-	vector<std::string> FullAccessionNameList
+	const vector<int>& KernelAccessionIndex,
+	const vector<int>& AccessionNameList,
+	const AlleleBits& Active,
+	const AlleleBits& Target,
+	const vector<std::string>& FullAccessionNameList
 	)	
 {
-
-	//PERFORM INITIAL MPI STUFF
-	MPI_Status status; //this struct contains three fields which will contain info about the sender of a received message
-						 // MPI_SOURCE, MPI_TAG, MPI_ERROR
-	
-	//MPI::Init ();  //Initialize MPI.
 	int nproc; MPI_Comm_size(MPI_COMM_WORLD, &nproc);  //Get the number of processes.
 	int procid; MPI_Comm_rank(MPI_COMM_WORLD, &procid);  //Get the individual process ID.
 	
-	//set up vectors to fill with results
-	//below is a stupid way to calculate the number of rows in the output file, value l (which = V1) 
-	//used to monitor progress and as the maximum vector index for shared output vectors
-	int l=0;
-	for (int i=MinCoreSize;i<MaxCoreSize+1;i=i+SamplingFreq)
-	{
-		for (int j=0;j<NumReplicates;j++)
-		{
-			l++;
-		}
-	}
+	int rsteps = 1 + (MaxCoreSize - MinCoreSize) / SamplingFreq; //number of steps from MinCoreSize to MaxCoreSize
+	int nreps = rsteps*NumReplicates; //number of rows in the output file
+	const int NumStats = 10; //a result is 9 numbers and the row, then the members of the core
 	
-	double V1 = (double)l; //(MaxCoreSize - MinCoreSize + 1)*NumReplicates; //number of rows in output vectors
-	vector<vector<double> > Results(V1, vector<double>(9)); //will contain numerical results
-	vector<vector<string> > Members(V1); //will contain core set members
-	
-	//***MPI:  RECEIVE RESULTS AT MASTER 0
-	//receive values from any slave, in any order, exiting when the number of 'receives' = the top vector size
+	//***MPI:  RECEIVE RESULTS AT MASTER 0, from any slave, in any order
 	if ( procid == 0 ) 
 	{
-		//set up variables for monitoring progress
-		int percent; //percent of analysis completed
-		int progindex = 0;  //index to monitor progress, percent = 100*(progindex/l)
-
-		//receive and process results from slave processors
-		unsigned int i = 0;
-		while (i<2*(Results.size())) //two receives per row
+		vector<vector<double> > Results(nreps);
+		vector<double> t(NumStats + MaxCoreSize);
+		int percent = -1;
+		for (int i=0;i<nreps;++i)
 		{
-			//probe the incoming message to determine its tag
-			int nchar; //will contain the length of the char array passed with tag=1
-			int vchar; //will contain the length of the vector passed with tag=0
-			int tag; //tag of message from sender
-			int source; //procid of sender
-			
-			MPI_Probe(MPI_ANY_SOURCE, MPI_ANY_TAG, MPI_COMM_WORLD, &status);
-			//MPI_Get_count(&status, MPI_CHAR, &nchar); //probes the length of the message, saves it in nchar
-			tag = status.MPI_TAG; //the tag defines which kind of comm it is, a vector of stats (0=resvec()) 
-			                      //or a char array describing the members of the core (1=cc)
-			source = status.MPI_SOURCE; //determine the source of the message so that you can define which sender to Recv from.  This will avoid an intervening message coming in after the MPI_Probe with a different length, causing a message truncated error.
-			
-			if (tag == 0)
-			{
-				//determine the length of the message tagged 0
-				MPI_Get_count(&status, MPI_DOUBLE, &vchar);
-
-				//cout <<" vchar="<<vchar<<" tag="<<tag<<" MPI_SOURCE="<<status.MPI_SOURCE<<" MPI_ERROR="<<status.MPI_ERROR<<"\n";
-
-				//receive the vector of results, tagged 0, from:
-				//MPI_Send(&resvec[0], resvec.size(), MPI_DOUBLE, 0, 0, MPI_COMM_WORLD);
-				vector<double> t(10);
-				MPI_Recv(&t[0], vchar, MPI_DOUBLE, source, 0, MPI_COMM_WORLD, &status);
-			
-				//load data from vector received onto Results, row number is last item t[9]
-				for (int j=0;j<9;++j)
-				{
-					Results[ t[9] ][j] = t[j];
-				}
-				t.clear();
-			}
-
-			else if (tag == 1)
-			{
-				//determine the length of the message tagged 1
-				MPI_Get_count(&status, MPI_CHAR, &nchar); //probes the length of the message, saves it in nchar
-
-				//cout <<" nchar="<<nchar<<" tag="<<tag<<" MPI_SOURCE="<<status.MPI_SOURCE<<" MPI_ERROR="<<status.MPI_ERROR<<"\n";
-				
-				//receive the vector<string> of the core set, tagged 1, from:
-				//MPI_Send(&m[0], nchar, MPI_CHAR, 0, 1, MPI_COMM_WORLD);
-				//vector<string> m(nchar);
-				char m[nchar];
-				MPI_Recv(&m[0], nchar, MPI_CHAR, source, 1, MPI_COMM_WORLD, &status);
-			
-				//load core set onto Members
-				//1. convert char array into a string
-				string mstr(m);
-			
-				//2. split string on delimiter ',<!>,'
-				string delim = ",<!>,";
-				vector<string> mvec( countSubstring(mstr, delim) );
-				unsigned int st = 0;
-				std::size_t en = mstr.find(delim);
-				int k = 0;
-				while (en != std::string::npos)
-				{
-					mvec[k] = mstr.substr(st, en-st);
-					st = en + delim.length();
-					en = mstr.find(delim,st);
-					++k;
-				}
-				string z = mstr.substr(st); //get row number as last item in mstr
-				int zz = atoi(z.c_str()); //convert string to c-string then to int
-			
-				//3. load onto Members
-				Members[zz] = mvec;
-				
-				//4. clean up
-				memset(m, 0, nchar);; mstr=""; mvec.clear();
-			}
-
-			++i;
+			MPI_Status status;
+			int n;
+			MPI_Recv(&t[0], t.size(), MPI_DOUBLE, MPI_ANY_SOURCE, 0, MPI_COMM_WORLD, &status);
+			MPI_Get_count(&status, MPI_DOUBLE, &n);
+			Results[(int)t[9]].assign(t.begin(), t.begin() + n);
 			
 			//display progress
-			progindex = progindex + 1;
-			percent = 100*( progindex/(V1*2) ); //number of rows X 2 repeats needed to complete search
-			printProgBar(percent); 
+			int now = 100*( (double)(i+1)/nreps );
+			if (now != percent) printProgBar(percent = now);
 		}
-	}//***MPI: END MASTER RECEIVE***/
+		
+		/*MPI: MASTER 0 WRITES OUTPUT*/
+		ofstream output(OutFilePath); 
+		output << "core size	random reference diversity	optimized reference diversity	random target diversity	optimized target diversity	alt random reference diversity	alt optimized reference diversity	alt random target diversity	alt optimized target diversity	core members" << "\n";
+		for (int i=0;i<nreps;i++)
+		{
+			for (int j=0;j<9;++j) output << Results[i][j] << "	";
+			output << "(";
+			for (unsigned int j=NumStats;j<Results[i].size();j++)
+				output << FullAccessionNameList[(int)Results[i][j]] << (j+1<Results[i].size() ? "," : ")\n");
+		}
+		output.close();
+		if (!output) cout << "\nERROR:  Could not write all results to " << OutFilePath << ".\n";
+	}//***MPI: END MASTER***/
 
-	
 	/***MPI:  SEND RESULTS FROM SLAVE PROCESSES***/
-	else if ( procid != 0 )
+	else
 	{
-		unsigned int r; //r = core size, 
-		int RandAcc, b, bsc, plateau; //nr = controller to repeat NumReplicates times
-								      //row = result vector row number, bsc = holds best sub core member, and other indexed accessions
-									  //plateau = index of the number of reps in optimization loop with same diversity value
-		double RandomActiveDiversity;
-		double AltRandomActiveDiversity;
-		double StartingRandomActiveDiversity;
-		double StartingAltRandomActiveDiversity;
-		double RandomTargetDiversity;
-		double AltRandomTargetDiversity;
-		double StartingDiversity;
-		double TempAltOptimizedActiveDiversity;
-		double AltOptimizedActiveDiversity;
-		double OptimizedTargetDiversity;
-		double AltOptimizedTargetDiversity;
-		double best;
-		double nnew;
-		vector<vector<vector<int> > > AlleleList;
-		vector<vector<vector<int> > > CoreAlleles;
-		vector<vector<vector<int> > > TdTempList;
-		vector<vector<vector<int> > > BestSubCoreAlleles;
-		std::string Standardize = "yes";  //a run that mimics the MSTRAT approach can be accomplished by setting Standardize="no", ensuring that Rarify="no", and setting up the var file so that each column in the .dat file is treated as a single locus, rather than two (or more) adjacent columns being treated as a single codominant locus.
-		vector<int> AccessionsInCore;
-		vector<int> AccessionsInSubCore;
-		vector<int> BestSubCore;
-		vector<int> BestSubCoreRevSorted;
-		vector<int> TempList;
-		vector<int> TempList2;
-		vector<int> bestcore;
-		vector<std::string> TempListStr;
-	
-		
-		//do parallelization so that each rep by core size combo can be
-		//handled by a distinct thread.  this involves figuring out the total
-		//number of reps*coresizes taking into account the SamplingFreq
-		int rsteps = 1 + floor( (MaxCoreSize - MinCoreSize) / SamplingFreq ); //number of steps from MinCoreSize to MaxCoreSize
-
 		//***MPI: figure out where to start and stop loop for each processor
-		int nreps = rsteps*NumReplicates;
 		int count = nreps/(nproc-1); //p-1 assumes a master, i.e. one less processor than total
-		int start = (procid-1) * count; //procid-1 makes you start at 0, assumes master is p0
-		int stop;
-		
-		if (nreps % (nproc-1) > (procid-1))
-		{
-			start += procid - 1;
-			stop = start + (count + 1); 
-		}
-		else
-		{
-			start += nreps % (nproc-1);
-			stop = start + count;
-		}
+		int extra = nreps % (nproc-1);
+		int start = (procid-1)*count + std::min(procid-1, extra); //procid-1 makes you start at 0, assumes master is p0
+		int stop = start + count + (procid-1 < extra ? 1 : 0);
+
+		//Differences between candidates are first found by counting bits, which is fast but may round differently.  Candidates that come
+		//within Close of the best one are compared by CalculateDiversity.
+		const double Close = 1e-9 + 4*std::numeric_limits<double>::epsilon()*Active.loci*Active.loci;
+		const int w = Active.words;
+		const unsigned int nk = KernelAccessionIndex.size();
+		vector<uint64_t> have, once, twice, rest, trial(w), every(w, 0); //every: alleles held by any accession
+		for (int j=0;j<Active.accessions;++j) for (int i=0;i<w;++i) every[i] |= Active.of(j)[i];
+		Wanted want;
+		want.bits.resize(w);
+		vector<int> AccessionsInCore, TempList;
+		vector<double> score;
 		
 		//iterate thru the relevant rows
 		for (int rnr=start;rnr<stop;++rnr)
 		{
-			r = MinCoreSize + ((rnr / NumReplicates) * SamplingFreq); //int rounds to floor
+			unsigned int r = MinCoreSize + ((rnr / NumReplicates) * SamplingFreq); //core size, int rounds to floor
+			double best, StartingRandomActiveDiversity, StartingAltRandomActiveDiversity, RandomTargetDiversity, AltRandomTargetDiversity;
+			double AltOptimizedActiveDiversity, OptimizedTargetDiversity, AltOptimizedTargetDiversity;
 			
-			//develop random starting core set
-			//clear AccessionsInCore and set size
-			AccessionsInCore.clear();
-			AccessionsInCore.resize(r);
-			
-			//add kernel accessions to core, if necessary
-			if (Kernel == "yes")
-			{
-				for (unsigned int i=0;i<KernelAccessionIndex.size();i++)
-				{
-					AccessionsInCore[i] = KernelAccessionIndex[i];
-				}
-			}
-
-			//clear TempList and set size					
-			TempList.clear();
-			TempList.resize( AccessionNameList.size() );
-			
-			//set list of available accessions in TempList, by erasing those already in the core
+			//develop random starting core set: the kernel accessions, then accessions chosen randomly from the others
+			AccessionsInCore = KernelAccessionIndex;
 			TempList = AccessionNameList;
-			//expunge the kernel accessions, so they are not available for random addition below
 			//KernelAccessionIndex has been reverse sorted so you don't go outside range after automatic resize by .erase
-			for (unsigned int i=0;i<KernelAccessionIndex.size();i++)
+			for (unsigned int i=0;i<nk;i++) TempList.erase(TempList.begin()+KernelAccessionIndex[i]);
+			for (unsigned int i=nk;i<r;i++)
 			{
-				b = KernelAccessionIndex[i];
-				TempList.erase(TempList.begin()+b);
-			}
-		
-			//randomly add accessions until r accessions are in the core. if there is a kernel, include those (done above)
-			//plus additional, randomly selected accessions, until you get r accessions
-			for (unsigned int i=KernelAccessionIndex.size();i<r;i++)
-			{
-				//choose an accession randomly from those available
-				//RandAcc = rand() % TempList.size();
 				std::uniform_int_distribution<int> uni(0,TempList.size()-1); // define random number generator interval to select items from TempList
-				RandAcc = uni(rng); //rng is mt19937_64
-				//add it to the list
-				AccessionsInCore[i] = TempList[RandAcc];
-			
-				//remove it from the list of available accessions
+				int RandAcc = uni(rng); //rng is mt19937_64
+				AccessionsInCore.push_back(TempList[RandAcc]);
 				TempList.erase(TempList.begin()+RandAcc);
 			}
 	
-			//assemble genotypes for random core and calculate diversity
-			//1. put together initial list of active alleles
-			CoreAlleles.clear();
-			CoreAlleles.resize( AccessionsInCore.size() );
-			for (unsigned int i=0;i<AccessionsInCore.size();i++)
+			//calculate diversity from random selection at active and target loci
+			Combine(AccessionsInCore, Active, have);
+			CalculateDiversity(have, Active, StartingRandomActiveDiversity, StartingAltRandomActiveDiversity);
+			best = StartingRandomActiveDiversity; //stays so if there is nothing to optimize
+			AltOptimizedActiveDiversity = StartingAltRandomActiveDiversity;
+			Combine(AccessionsInCore, Target, have);
+			CalculateDiversity(have, Target, RandomTargetDiversity, AltRandomTargetDiversity);
+			have.assign(w, 0);
+
+			//BEGIN OPTIMIZATION.  If r = kernel size = MinCoreSize then do no optimization but still calculate all variables.
+			//The diversity recovered during the prior iteration is that of the alleles in before.  Its value is worked out only when the
+			//new core is not clearly better.
+			vector<uint64_t> before(w, 0);
+			double about = 0; //sum of the standardized diversity over loci, by counting bits
+			while (r > nk)
 			{
-				b = AccessionsInCore[i];
-				CoreAlleles[i] = ActiveAlleleByPopList[b];
-			}
-
-			//2. calculate diversity from random selection at active loci
-			AlleleList.clear();
-			AlleleList = CoreAlleles;
-	
-			MyCalculateDiversity(AlleleList, ActiveMaxAllelesList, Standardize, rng, RandomActiveDiversity, AltRandomActiveDiversity);
-			//in MyCalculateDiversity, latter two variables are updated as references
-			//save them away in non-updated variables
-			StartingRandomActiveDiversity = RandomActiveDiversity;
-			StartingAltRandomActiveDiversity = AltRandomActiveDiversity;
-
-			//3. calculate diversity from random selection at target loci
-			AlleleList.clear();
-			AlleleList.resize( AccessionsInCore.size() );
-			for (unsigned int j=0;j<AccessionsInCore.size();j++)
-			{
-				b = AccessionsInCore[j];
-				AlleleList[j] = TargetAlleleByPopList[b];
-			}
-			MyCalculateDiversity(AlleleList, TargetMaxAllelesList, Standardize, rng, RandomTargetDiversity, AltRandomTargetDiversity);
-
-
-			//BEGIN OPTIMIZATION
-			StartingDiversity = 0; //this is the diversity recovered during the prior iteration.
-			plateau = 0; //count of the number of times you have found the best value, evaluates when you are
-						 //stuck on a plateau, assuming acceptance criterion allows downhill steps
-			//this is the iterations step, now an indefinite loop that is broken when 
-			//no improvement is made during the course of the optimization algorithm
-			//If r = kernel size = MinCoreSize then do no optimization but still calculate all variables.
-			if (KernelAccessionIndex.size() == r)
-			{
-				//assemble genotypes for core
-				//1. put together initial list
-				CoreAlleles.clear();
-				CoreAlleles.resize(r);
-				for (unsigned int i=0;i<r;i++)
+				//1. alleles held by at least one and by at least two members of the core
+				once.assign(w, 0); twice.assign(w, 0);
+				for (unsigned int j=0;j<r;++j)
 				{
-					b = AccessionsInCore[i];
-					CoreAlleles[i] = ActiveAlleleByPopList[b];
+					const uint64_t* a = Active.of(AccessionsInCore[j]);
+					for (int i=0;i<w;++i) { twice[i] |= once[i] & a[i]; once[i] |= a[i]; }
 				}
 				
-				AlleleList = CoreAlleles;
-				
-				MyCalculateDiversity(AlleleList, ActiveMaxAllelesList, Standardize, rng, RandomActiveDiversity, AltRandomActiveDiversity);
-				best = RandomActiveDiversity; //best is equivalent to OptimizedActiveDiversity
-				AltOptimizedActiveDiversity = AltRandomActiveDiversity;
-			}
-			else
-			{
-				//do optimization
-				while ( true )
+				//2. go through all possible subsets of size r-1, noting which is best: the one without the accession whose own alleles count least.
+				//If there is a kernel, do not swap out any of those accessions (they are the first nk items).
+				for (int i=0;i<w;++i) want.bits[i] = once[i] & ~twice[i];
+				want.find(Active);
+				score.assign(r, 0);
+				double least = std::numeric_limits<double>::max();
+				for (unsigned int i=nk;i<r;i++)
 				{
-					//assemble genotypes for core
-					//1. put together initial list
-					CoreAlleles.clear();
-					CoreAlleles.resize(r);
-					for (unsigned int i=0;i<r;i++)
+					score[i] = WantedDiversity(Active.of(AccessionsInCore[i]), want, Active);
+					least = std::min(least, score[i]);
+				}
+				int drop = -1, similar = 0;
+				for (unsigned int i=nk;i<r;i++) if (score[i] <= least + Close) { drop = i; ++similar; }
+				if (similar > 1)
+				{
+					double d = 0, alt, top = 0, last = -1;
+					for (unsigned int i=nk;i<r;i++)
 					{
-						b = AccessionsInCore[i];
-						CoreAlleles[i] = ActiveAlleleByPopList[b];
-					}
-		
-					//2. go through all possible subsets of size r-1, one at a time, noting which is best.
-					//If there is a kernel, do not swap out any of those accessions (they are retained as the
-					//first KernelAccessionIndex.size() items in CoreAlleles).  Accomplished by starting for loop
-					//at KernelAccessionIndex.size().
-					best=0;
-					for (unsigned int i=KernelAccessionIndex.size();i<CoreAlleles.size();i++)
-					{
-						//remove each item consecutively from the list of all populations in the core
-						AlleleList.clear();
-						TdTempList.clear();
-				
-						TdTempList = CoreAlleles; //copy to temporary vector
-						TdTempList.erase( TdTempList.begin() + i);
-						AlleleList = TdTempList;
-			
-						TempList2.clear();
-						TempList2 = AccessionsInCore;
-						TempList2.erase(TempList2.begin() + i);
-						AccessionsInSubCore = TempList2;
-
-						/*Data structure for SubCoreAlleles:
-						SubCore 1..r
-							Population 1..(r-1)
-								AlleleArray 1..NumLoci		
-			
-						--3. fuse alleles from the same locus into a single array, for all accessions, for the current subcore
-						--4. assemble a list of diversity (M) for each locus separately
-						--5. standardize the M values to the maximum possible number of alleles at that locus, and add them up to get final estimate of standardized allelic diversity in the core.  then divide by the number of loci to get a number that is comparable across data sets.
-						--5.5. simultaneous to the calculation, keep track of which subcore is best
-						*/
-			
-						MyCalculateDiversity(AlleleList, ActiveMaxAllelesList, Standardize, rng, RandomActiveDiversity, AltRandomActiveDiversity);
-						nnew = RandomActiveDiversity;
-
-						if (nnew >= best) // >= allows sideways movement during hill climbing
+						if (score[i] > least + Close) continue;
+						if (score[i] != 0 || last != 0) //accessions without an allele of their own all give the same
 						{
-							best = nnew;
-
-							BestSubCore.clear();
-							BestSubCore = AccessionsInSubCore;
-							BestSubCoreAlleles.clear();
-							BestSubCoreAlleles = AlleleList;
+							const uint64_t* a = Active.of(AccessionsInCore[i]);
+							for (int z=0;z<w;++z) trial[z] = once[z] & ~(a[z] & ~twice[z]);
+							CalculateDiversity(trial, Active, d, alt);
+							last = score[i];
 						}
-					}  //for loop cycles thru all subcores
-
-					//reverse sort BestSubCore to support easy assembly of pared TempList below
-					BestSubCoreRevSorted = BestSubCore;
-					std::sort(BestSubCoreRevSorted.begin(), BestSubCoreRevSorted.end(), std::greater<int>());
-	
-					/*
-					6. take the subcore with greatest diversity and consecutively add each 
-					possible additional accession from the base collection.  find the core of size r 
-					(not r-1 subcore) that has the greatest diversity.
-
-					suppress the IDs of those accessions found in the BestSubCore from the 
-					list of all accessions to get a list of remaining accessions.*/
-					TempList = AccessionNameList;
-					for (unsigned int k=0;k<BestSubCoreRevSorted.size();k++)
-					{
-						bsc = BestSubCoreRevSorted[k];
-						TempList.erase( TempList.begin() + bsc );
+						if (d >= top) { top = d; drop = i; } // >= allows sideways movement during hill climbing
 					}
-			
-					//shuffle the list of remaining accessions, so addition order is not predictable
-					//std::random_shuffle (TempList.begin(), TempList.end());
-					std::shuffle (TempList.begin(), TempList.end(), rng);
-					
-					//add each remaining accession consecutively, calculate diversity, test 
-					//whether it is better than the prior one
-					best = 0;
+				}
+				
+				//3. list the accessions that are not in the subset, in random order
+				AccessionsInCore.erase(AccessionsInCore.begin() + drop);
+				vector<char> in(AccessionNameList.size(), 0);
+				for (unsigned int j=0;j<AccessionsInCore.size();++j) in[AccessionsInCore[j]] = 1;
+				TempList.clear();
+				for (unsigned int j=0;j<in.size();++j) if (!in[j]) TempList.push_back(j);
+				std::shuffle (TempList.begin(), TempList.end(), rng);
+				
+				//4. add the one that brings most
+				Combine(AccessionsInCore, Active, rest);
+				for (int i=0;i<w;++i) want.bits[i] = every[i] & ~rest[i];
+				want.find(Active);
+				score.resize(TempList.size());
+				double most = 0;
+				for (unsigned int k=0;k<TempList.size();k++)
+				{
+					score[k] = WantedDiversity(Active.of(TempList[k]), want, Active);
+					most = std::max(most, score[k]);
+				}
+				int add = -1;
+				similar = 0;
+				for (unsigned int k=0;k<TempList.size();k++) if (score[k] >= most - Close) { add = TempList[k]; ++similar; }
+				if (similar > 1)
+				{
+					double d = 0, alt, top = 0, last = -1;
 					for (unsigned int k=0;k<TempList.size();k++)
 					{
-						bsc = TempList[k];
-			
-						//define the core
-						TempList2 = BestSubCore;
-						TempList2.resize( TempList2.size() + 1 );
-						TempList2[TempList2.size()-1] = bsc; //add new accession to last vector element
-						AccessionsInCore = TempList2;
-			
-						//assemble the allelelist for the core
-						TdTempList = BestSubCoreAlleles;
-						TdTempList.resize( TdTempList.size() + 1 );
-						TdTempList[TdTempList.size()-1] = ActiveAlleleByPopList[bsc];
-						AlleleList = TdTempList;
-			
-						//calculate diversity
-						MyCalculateDiversity(AlleleList, ActiveMaxAllelesList, Standardize, rng, nnew, TempAltOptimizedActiveDiversity); 
-		
-						/* print progress of search
-							for (unsigned int  z=0;z<AccessionsInCore.size();++z) cout << AccessionsInCore[z] << ",";
-							cout << "  ";
-							for (unsigned int  z=0;z<bestcore.size();++z) cout << bestcore[z] << ",";					
-							cout << "  " << nnew << "  " << best << "  " << StartingDiversity << "  ";
-							cout << "\n";					
-						*/
-
-						//test whether current diversity is higher than the best diversity found so far
-						//if (nnew > best) // > no sideways movement during hill climbing
-						if (nnew >= best) // >= allows sideways movement during hill climbing
+						if (score[k] < most - Close) continue;
+						if (score[k] != 0 || last != 0) //accessions that add nothing all give the same
 						{
-							best = nnew;
-							bestcore = AccessionsInCore;
-							//save the alternative diversity value for the best core
-							AltOptimizedActiveDiversity = TempAltOptimizedActiveDiversity;
+							const uint64_t* a = Active.of(TempList[k]);
+							for (int z=0;z<w;++z) trial[z] = rest[z] | a[z];
+							CalculateDiversity(trial, Active, d, alt);
+							last = score[k];
 						}
+						if (d >= top) { top = d; add = TempList[k]; } // >= allows sideways movement during hill climbing
 					}
+				}
+				AccessionsInCore.push_back(add);
+				for (int z=0;z<w;++z) have[z] = rest[z] | Active.of(add)[z];
 
-					/* print progress of search
-						cout << "best=" << best << " StartingDiversity=" << StartingDiversity << " r=" << r << " ";
-						for (unsigned int z=0;z<bestcore.size();++z) cout << bestcore[z] << ",";
-						cout << "\n";
-
-					*/
-
-					AccessionsInCore = bestcore; //define starting variable for next MSTRAT iteration
-		
-					//if there has been no improvement from the prior iteration, you have reached
-					// the plateau and should exit the repeat
-					if (best == StartingDiversity) 
-					{
-						plateau++;
-						if (plateau > 0) break;
-					}
-					else if (best > StartingDiversity) 
-					{
-						//update starting values and repeat
-						StartingDiversity = best;
-					}
-				} //while(true) endless loop
+				//5. if there has been no improvement from the prior iteration, you have reached the plateau and should exit the repeat
+				want.bits = every;
+				want.few = false;
+				double now = WantedDiversity(have.data(), want, Active);
+				if (now <= about + Close)
+				{
+					double StartingDiversity, alt;
+					CalculateDiversity(have, Active, best, AltOptimizedActiveDiversity);
+					CalculateDiversity(before, Active, StartingDiversity, alt);
+					if (best == StartingDiversity) break;
+					if (best < StartingDiversity) continue; //keep the better one for comparison
+				}
+				about = now;
+				before = have;
 			}
 
-			//7. Calculate diversity at target loci
-			//assemble the target loci allelelist for the accessions in the best core
-			AlleleList.clear();
-			AlleleList.resize( AccessionsInCore.size() );
-			for (unsigned int j=0;j<AccessionsInCore.size();j++)
-			{
-				b = AccessionsInCore[j];
-				AlleleList[j] = TargetAlleleByPopList[b];
-			}
-	
 			//calculate diversity at target loci based upon the optimized core selection
-			MyCalculateDiversity(AlleleList, TargetMaxAllelesList, Standardize, rng, OptimizedTargetDiversity, AltOptimizedTargetDiversity);
-
-			//8. Assemble stats for optimized core and add to output vectors
-			//create a list of accession names from the list of accession ID's in AccessionsInCore
-			sort( AccessionsInCore.begin(), AccessionsInCore.end() );
-			
-			TempListStr.clear();
-			TempListStr.resize(r);
-			for (unsigned int i=0;i<AccessionsInCore.size();i++)
-			{
-				b = AccessionsInCore[i];
-				TempListStr[i] = FullAccessionNameList[b];
-			}
+			Combine(AccessionsInCore, Target, have);
+			CalculateDiversity(have, Target, OptimizedTargetDiversity, AltOptimizedTargetDiversity);
 
 			/***MPI: BUILD & SEND RESULTS VECTOR***/
-			//load the variables onto the results vectors
-			
-			//no need to calculate row number, it is the same as rnr, formula saved because it might be useful later
-			//row = ((r - MinCoreSize)*NumReplicates) + nr - ( (NumReplicates*(SamplingFreq-1))*( (r-MinCoreSize)/SamplingFreq ) );
-			// (r - MinCoreSize)*NumReplicates) + nr specifies row number if SamplingFreq=1
-			// (NumReplicates*(SamplingFreq-1)) specifies a step value to correct when SamplingFreq>1
-			// ( (r-MinCoreSize)/SamplingFreq ) specifies the replicate on core size, accounting for SamplingFreq
-			// see file Calculation of row value.xlsx for development of the 'row' index
-			
-			//put results 0-8 into a vector, resvec, return row as last item
-			vector<double> resvec(10);
-
-			resvec[0] = double(r);
-			resvec[1] = StartingRandomActiveDiversity;//RandomActiveDiversity;
-			resvec[2] = best; //equivalent to OptimizedActiveDiversity
-			resvec[3] = RandomTargetDiversity;
-			resvec[4] = OptimizedTargetDiversity;
-			resvec[5] = StartingAltRandomActiveDiversity;//AltRandomActiveDiversity;
-			resvec[6] = AltOptimizedActiveDiversity;
-			resvec[7] = AltRandomTargetDiversity;
-			resvec[8] = AltOptimizedTargetDiversity;
-			resvec[9] = double(rnr);
-			
-			//send result vector to master 0, send row number, rnr, as last element.
-			//message is tagged as 0
-			//here you are pointing to the first element, then returning resvec.size() doubles-
-			//worth of memory from that starting location.
+			sort( AccessionsInCore.begin(), AccessionsInCore.end() );
+			double stats[NumStats] = {(double)r, StartingRandomActiveDiversity, best, RandomTargetDiversity, OptimizedTargetDiversity,
+				StartingAltRandomActiveDiversity, AltOptimizedActiveDiversity, AltRandomTargetDiversity, AltOptimizedTargetDiversity, (double)rnr};
+			vector<double> resvec(stats, stats + NumStats);
+			resvec.insert(resvec.end(), AccessionsInCore.begin(), AccessionsInCore.end());
 			MPI_Send(&resvec[0], resvec.size(), MPI_DOUBLE, 0, 0, MPI_COMM_WORLD);
-			/***MPI: END BUILD & SEND RESULTS VECTOR***/
-
-			/***MPI: BUILD & SEND MEMBERS VECTOR***/
-			//add row number as last item in TempListStr
-			TempListStr.resize(TempListStr.size()+1);
-			stringstream ss;
-			ss << rnr;	//convert int to stringstream to string			
-			TempListStr[ TempListStr.size() - 1 ] = ss.str();
-		
-			//convert vector<string> to a single, ',<!>,' delimited, string
-			string concat;
-			for (unsigned int i=0;i<TempListStr.size();++i)
-			{
-				concat += TempListStr[i]; //add vector element
-				if (i<TempListStr.size()-1) concat += ",<!>,"; //add delimiter, except for last item
-			}
-			//convert the string to a char array
-			char cc[concat.size()+1];
-			strcpy(cc, concat.c_str());
-			
-			//send the char array to master0 tagged as 1
-			//tagged as 1 to distinguish from result vector send
-			MPI_Send(&cc, sizeof(cc), MPI_CHAR, 0, 1, MPI_COMM_WORLD);
-
 		} //end for loop over rows
 	} //***MPI:  END SEND
-	
-
-	/*MPI: MASTER 0 WRITES OUTPUT*/
-	if ( procid == 0 )
-	{
-		//set up file stream for output file
-		ofstream output; 
-		output.open(OutFilePath);
-		output.close(); //quick open close done to clear any existing file each time program is run
-		output.open(OutFilePath, ios::out | ios::app); //open file in append mode
-		output << "core size	random reference diversity	optimized reference diversity	random target diversity	optimized target diversity	alt random reference diversity	alt optimized reference diversity	alt random target diversity	alt optimized target diversity	core members" << "\n";
-		
-		//write out results row by row
-		for (int i=0;i<V1;i++)
-		{
-			//write variables
-			output 	<< Results[i][0] 
-					<< "	" << Results[i][1] 
-					<< "	" << Results[i][2] 
-					<< "	" << Results[i][3] 
-					<< "	" << Results[i][4] 
-					<< "	" << Results[i][5] 
-					<< "	" << Results[i][6] 
-					<< "	" << Results[i][7] 
-					<< "	" << Results[i][8] 
-					<< "	" << "(";
-			//write Accessions retained
-			for (unsigned int j=0;j<Members[i].size();j++)
-			{
-				if ( j==(Members[i].size() - 1) )
-				{
-					//add trailing parentheses and move to next row
-					output << Members[i][j] << ")\n";
-				}
-				else
-				{
-					output << Members[i][j] << ",";
-				}
-			}
-		}
-	
-		//wrap up write step
-		output.close();
-	} /***MPI: END MASTER WRITE***/
-	
-	//Terminate MPI.
-	//MPI::Finalize ( );
-
 }
