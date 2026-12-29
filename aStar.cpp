@@ -439,7 +439,7 @@ struct FindNodeViaAccName : public binary_function<Node, std::string, bool>
 //class Node methods
 
 //constructor and destructor
-Node::Node() {}
+Node::Node() : f0(0), g(0), h0(0), a0(0), a1(0), a2(0), PopSize(0) {}
 Node::~Node() {}
 
 //get info from class Node
@@ -656,7 +656,7 @@ int aStar (
 			ParentPath.push_back(node_current.GetAccName());
 			
 			//print ordered core to terminal
-			cout << "\nThe ideal core set contains "<<ParentPath.size()<<" accessions.\n";
+			cout << "\nThe core set contains "<<ParentPath.size()<<" accessions.  (The search does not backtrack, so a smaller set may exist.)\n";
 			cout << "One ideal core = ";
 			for (i=0;i<ParentPath.size();++i) 
 			{
@@ -735,6 +735,7 @@ int aStar (
 		OPENlist = emptyl; //clear OPENlist so you can add updated successors
 		s.clear();  //clear the vector<Node>, treated as public for input by multiple threads
 		s.resize(v.size()); //resize to number of possible successor nodes
+		const vector<Node> Before = AllNodes; //threads read this copy and write only to s
 		
 		
 
@@ -761,7 +762,7 @@ int aStar (
 				//set AlleleCounts to unique alleles at all loci in ParentPath of node_current + this successor
 				ParentPath.clear();
 				ParentPath.resize(node_current.Getf0() + 1);
-				ParentPath = MyReconstructPathII(AllNodes[l], AllNodes);
+				ParentPath = MyReconstructPathII(Before[l], Before);
 
 				/*
 				cout << "AlleleCounts for " << nn << " before updating: ";
@@ -778,8 +779,9 @@ int aStar (
 				cout << "\n";
 				*/
 
-				w = MyGetUpdatedAlleleCounts(ParentPath, AllNodes, RefPloidyList); //calculate allele counts for ParentPath + this successor
-				AllNodes[l].SetAlleleCounts(w); //set new prospective allele counts
+				w = MyGetUpdatedAlleleCounts(ParentPath, Before, RefPloidyList); //calculate allele counts for ParentPath + this successor
+				Node me = Before[l];
+				me.SetAlleleCounts(w); //set new prospective allele counts
 
 				/*
 				cout << "AlleleCounts for " << nn << " after updating: ";
@@ -789,14 +791,16 @@ int aStar (
 				*/
 
 				//recalculate distances for node given new parent
-				MyCalculatef(AllNodes[l], AllNodes, goalstate, RefPloidyList, AlleleFrequencies); //AllNodes[l] updated as reference
+				MyCalculatef(me, Before, goalstate, RefPloidyList, AlleleFrequencies); //me updated as reference
 
 				//accumulate updated nodes into a single vector, to be pushed onto OPENlist later
-				s[i] = AllNodes[l];
+				s[i] = me;
 
 			}
 		}//end pragma omp parallel if
 
+
+		for (i=0;i<v.size();++i) for (l=0;l<(int)AllNodes.size();++l) if (AllNodes[l].GetAccName() == v[i]) { AllNodes[l] = s[i]; break; }
 
 		//add vector of updated nodes onto OPENlist via .pushs, which sorts them properly
 		OPENlist.pushs(s);
