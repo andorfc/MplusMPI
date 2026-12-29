@@ -1,6 +1,6 @@
 To compile:  use "make"
 Usage: m+ varfile datfile [-m mincoresize maxcoresize samplingfreq reps outputfile] [-r]
-        [-k kernelfile] [-a idealcorefile]
+        [-k kernelfile] [-a idealcorefile] [-s seed]
 where, 
 varfile = path to MSTRAT .var file
 datfile = path to MSTRAT .dat file
@@ -22,6 +22,8 @@ Options:
 -a idealcorefile = compute the minimum set of accessions necessary to retain all variation,
         i.e. the "ideal" or "best" core, using the A* search algorithm, write output to 
         idealcorefile.
+-s seed = integer that starts the random numbers. The same seed, input and number of processes
+        give the same output. Without it the clock is used.
 
 Notes:  Missing data must be coded as 9999. Option -m uses MPI and -a uses OpenMP.
         For best performance, avoid combining -m and -a in a single command. Always

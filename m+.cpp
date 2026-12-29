@@ -34,33 +34,13 @@ vector<string> split(string const &input)
     return ret;
 }
 
-//removes duplicate values from a list but does not alter sort order
-vector<std::string> unsortedRemoveDuplicates(vector<std::string> numbers)
+//report an error once, stop all processes
+void Quit(int procid, std::string msg)
 {
-	vector<std::string> uniqvec;
-	std::string b;
-	for (unsigned int i=0;i<numbers.size();++i)
-	{
-		b = numbers[i];
-		if (std::find( uniqvec.begin(), uniqvec.end(), b) == uniqvec.end() ) uniqvec.push_back(b); //number has not been seen, add it
-	}
-	return uniqvec;
-}
-
-//tabulates the ploidy for each locus
-vector<int> GetPloidy(vector<std::string> AllLociNameList, vector<std::string> UniqLociNameList)
-{
-	int n;
-	std::string b;
-	vector<int> PloidyList;
-	for (unsigned int i=0;i<UniqLociNameList.size();++i)
-	{
-		b = UniqLociNameList[i];
-		n = std::count (AllLociNameList.begin(), AllLociNameList.end(), b);
-		PloidyList.push_back(n);
-	}
-	
-	return PloidyList;
+	if (procid == 0) cout << "\nERROR:  " << msg << "  Quitting...\n\n" << std::flush;
+	MPI_Barrier(MPI_COMM_WORLD);
+	MPI_Finalize();
+	exit (EXIT_FAILURE);
 }
 
 int MyProcessVarFile(char* VarFileBuffer, vector<int>& AllColumnIDList, vector<std::string>& AllLociNameList, vector<int>& ActiveColumnIDList, vector<std::string>& ActiveLociNameList, vector<int>& TargetColumnIDList, vector<std::string>& TargetLociNameList, vector<vector<int> >& ColKeyToAllAlleleByPopList, vector<int>& ReferenceOrTargetKey, vector<int>& PloidyList, vector<std::string>& UniqLociNameList)
@@ -105,64 +85,31 @@ int MyProcessVarFile(char* VarFileBuffer, vector<int>& AllColumnIDList, vector<s
 		}
     }
 	
-	//make a key showing which loci are target and which are reference
-	//this will be used later to sort out the AllAlleleByPopList
-	std::string uniqloc;
-	std::string currloc;
-	
-	//find unique locus names, retains sort order
-	UniqLociNameList = unsortedRemoveDuplicates(AllLociNameList);
-
-	//tabulate the ploidy for each locus
-	PloidyList = GetPloidy(AllLociNameList, UniqLociNameList);
-	
-	//define 2d vector that is key to columns, size to number of unique loci
-	ColKeyToAllAlleleByPopList.resize( UniqLociNameList.size() ); //size to number of loci
-	int b;
-	for (unsigned int i=0;i<UniqLociNameList.size();++i)
+	//list unique loci in order of appearance, the columns that belong to each, and whether they are reference(0) or target(1)
+	std::unordered_map<std::string,int> seen;
+	std::unordered_set<int> targets(TargetColumnIDList.begin(), TargetColumnIDList.end());
+	for (k=0;k<AllLociNameList.size();++k)
 	{
-		uniqloc = UniqLociNameList[i];
-		for (k=0;k<AllLociNameList.size();++k)
+		int kind = targets.count(AllColumnIDList[k]) ? 1 : 0;
+		std::unordered_map<std::string,int>::iterator it = seen.find(AllLociNameList[k]);
+		int loc;
+		if (it == seen.end())
 		{
-			currloc = AllLociNameList[k];
-			if (currloc == uniqloc)
-			{
-				b = AllColumnIDList[k]; //get the corresponding value in the columnID list
-				ColKeyToAllAlleleByPopList[i].push_back(b);	
-			}	
-		}		
-	}
-	
-	//define a 1d vector that describes whether the loci in the ColKey are reference(0) or target(1)
-	double rt;
-	ReferenceOrTargetKey.resize( ColKeyToAllAlleleByPopList.size() ); //sized to same length as key
-	for (unsigned int i=0;i<ColKeyToAllAlleleByPopList.size();++i)
-	{
-		rt=0;
-		//test whether all elements are categorized as reference or as target, if not, raise error
-		for (k=0;k<ColKeyToAllAlleleByPopList[i].size();++k)
-		{
-			b=ColKeyToAllAlleleByPopList[i][k];
-			if(std::find(ActiveColumnIDList.begin(), ActiveColumnIDList.end(), b) != ActiveColumnIDList.end())
-			{
-   			 	//column is reference
-   			 	rt=rt+0;
-			} 
-			else if(std::find(TargetColumnIDList.begin(), TargetColumnIDList.end(), b) != TargetColumnIDList.end())
-			{
-    			//column is target
-    			rt=rt+1;
-			}
+			loc = UniqLociNameList.size();
+			seen[AllLociNameList[k]] = loc;
+			UniqLociNameList.push_back(AllLociNameList[k]);
+			ColKeyToAllAlleleByPopList.push_back(vector<int>());
+			ReferenceOrTargetKey.push_back(kind);
+			PloidyList.push_back(0);
 		}
-		
-		//test whether columns in key represent reference or target loci
-		if (rt == 0) ReferenceOrTargetKey[i] = 0; //it is a reference
-		else if (  rt/ColKeyToAllAlleleByPopList[i].size() == 1 ) ReferenceOrTargetKey[i] = 1; //it is a target
-		else 
+		else loc = it->second;
+		if (ReferenceOrTargetKey[loc] != kind)
 		{
 			cout << "ERROR:  Some loci are described as both reference and target.  Please check your var file. Quitting...\n\n";
 			exit (EXIT_FAILURE);
 		}
+		ColKeyToAllAlleleByPopList[loc].push_back(AllColumnIDList[k]);
+		PloidyList[loc]++;
 	}
 	return 0;
 }
@@ -184,13 +131,14 @@ char * MyBigRead(char* DatFilePath)
 	rewind (pFile);
 
 	// allocate memory to contain the whole file:
-	buffer = (char*) malloc (sizeof(char)*lSize);
+	buffer = (char*) malloc (sizeof(char)*(lSize+1));
 	if (buffer == NULL) {fputs ("Memory error",stderr); exit (2);}
 
 	// copy the file into the buffer:
 	result = fread (buffer,1,lSize,pFile);
 	if (result != lSize) {fputs ("Reading error",stderr); exit (3);}
 
+	buffer[lSize] = '\0'; //terminate, buffer is used as a C string
 	fclose (pFile);
 	return buffer;
 }
@@ -291,10 +239,11 @@ int MyProcessDatFileIII(char* DatFileBuffer, int procid, vector<int> AllColumnID
 	//read buffer into a vector, one line per item
 	while (getline(s, foo))//get line from s, put in foo, consecutively
 	{
-		bufvec.push_back(foo);  
+		if (foo.find_first_not_of(" \t\r") != std::string::npos) bufvec.push_back(foo); //skip blank lines
 	}
 	
 	s.str(""); //clear stringstream
+	stringstream().swap(s); //release its memory
 	int row = bufvec.size();
 		
 	//sort vector so that individuals from the same population form consecutive elements
@@ -305,6 +254,15 @@ int MyProcessDatFileIII(char* DatFileBuffer, int procid, vector<int> AllColumnID
 	for (i=0;i<bufvec.size();++i) bufvec2d[i] = split(bufvec[i]);
 	vector<std::string>().swap(bufvec); //clear bufvec
 	
+	if (bufvec2d.empty()) Quit(procid, "The dat file has no rows.");
+	unsigned int ncol = 0;
+	for (i=0;i<AllColumnIDList.size();++i) if ((unsigned int)AllColumnIDList[i] + 1 > ncol) ncol = AllColumnIDList[i] + 1;
+	for (i=0;i<bufvec2d.size();++i) if (bufvec2d[i].size() < ncol)
+	{
+		stringstream e; e << "Accession " << bufvec2d[i][0] << " has a row with " << bufvec2d[i].size() << " columns in the dat file, the var file needs " << ncol << ".";
+		Quit(procid, e.str());
+	}
+
 	//stop the clock
 	time (&endm);
 	double dif = difftime (endm,startm);
@@ -672,8 +630,9 @@ bool fileExists(const char *fileName)
 
 vector<int> MyRemoveTargetAlleles(vector<int> AllAlleles, vector<int> AllColumnIDList, vector<int> TargetColumnIDList)
 {
+	std::unordered_set<int> targets(TargetColumnIDList.begin(), TargetColumnIDList.end());
 	unsigned int checker, j;
-	unsigned int i=0;
+	size_t i=0;
 	vector<int> AllRefAlleles;
 	
 	while (i<AllAlleles.size())
@@ -682,7 +641,7 @@ vector<int> MyRemoveTargetAlleles(vector<int> AllAlleles, vector<int> AllColumnI
 		while (j<AllColumnIDList.size()) //this routine follows along, mapping column ids to target or, implicitly, reference
 		{
 			checker = AllColumnIDList[j];		
-			if(std::find(TargetColumnIDList.begin(), TargetColumnIDList.end(), checker) != TargetColumnIDList.end()) 
+			if(targets.count(checker)) 
 			{
 				// TargetColumnIDList contains checker
 				++j;
@@ -724,27 +683,23 @@ void MyMakeRefAllelesByLocus(vector<vector<int> > RefAllelesIntoRows, vector<str
 	vector<std::pair<std::string, vector<int> > > lola;
 	std::pair<std::string, vector<int> > la; //locus name, allele list pair
 	
-	unsigned int i, j, k;
+	unsigned int i, k;
 	int locindex;
-	std::string locname, b;
+	std::string locname;
+	std::unordered_map<std::string,int> where;
 	for (i=0;i<ActiveLociNameList.size();++i)
 	{
 		locname = ActiveLociNameList[i];
 		//test whether the list of locus names/alleles already contains this locus
 		locindex = -1; //default value will cause an error if not explicitly set
-		for (j=0;j<lola.size();++j)
-		{
-			b = lola[j].first;
-			if (locname == b) //there is already data for that locus
-			{
-				locindex = j;
-			}
-		}
+		std::unordered_map<std::string,int>::iterator f = where.find(locname);
+		if (f != where.end()) locindex = f->second; //there is already data for that locus
 		if (locindex == -1)  //locname not found, add a pair
 		{
 			locindex = lola.size(); 
 			lola.push_back(la);//add an empty pair onto the vector of loci
 			lola[locindex].first = locname;
+			where[locname] = locindex;
 		}
 		
 		//add the column of data defined by locname to the appropriate pair.second, defined by locindex in lola
@@ -835,11 +790,13 @@ std::ifstream::pos_type filesize(const char* filename)
 int main( int argc, char* argv[] )
 {
 	//***MPI: INITIAL STEPS***
-	MPI::Init ();  //Initialize MPI.
-	int procid = MPI::COMM_WORLD.Get_rank ( );  //Get the individual process ID.
-	int nprocs = MPI::COMM_WORLD.Get_size ( );
+	MPI_Init(&argc, &argv);  //Initialize MPI.
+	int procid; MPI_Comm_rank(MPI_COMM_WORLD, &procid);  //Get the individual process ID.
+	int nprocs; MPI_Comm_size(MPI_COMM_WORLD, &nprocs);
 
 	//***MPI: ALL PROCESSORS PARSE THE COMMAND LINE***
+	if (argc < 3) Quit(procid, "Usage: m+ varfile datfile [-m mincoresize maxcoresize samplingfreq reps outputfile] [-r] [-k kernelfile] [-a idealcorefile] [-s seed]");
+	unsigned long long seed = (unsigned long long)chrono::high_resolution_clock::now().time_since_epoch().count();
 	//get mandatory command line arguments
 	char* VarFilePath = argv[1];
 	char* DatFilePath = argv[2];
@@ -869,6 +826,7 @@ int main( int argc, char* argv[] )
 	{
 		if ( string(argv[i]) == "-m" ) 
     	{
+        	if (i + 5 >= argc) Quit(procid, "-m needs five values.");
         	DoM = "yes";
         	MinCoreSize = atoi(argv[i+1]);
 			MaxCoreSize = atoi(argv[i+2]);
@@ -877,12 +835,14 @@ int main( int argc, char* argv[] )
 			OutFilePath = argv[i+5];
 		}
 
+		if ( string(argv[i]) == "-s" && i + 1 < argc ) seed = strtoull(argv[i+1], NULL, 10);
+
 		if ( string(argv[i]) == "-r" ) 
     	{
         	Rarify = "yes";
 		}
 
-		if ( string(argv[i]) == "-k" ) 
+		if ( string(argv[i]) == "-k" && i + 1 < argc ) 
     	{
         	Kernel = "yes";
         	KerFilePath = argv[i+1];
@@ -896,7 +856,7 @@ int main( int argc, char* argv[] )
 			}
 		}
 		
-		if ( string(argv[i]) == "-a" ) 
+		if ( string(argv[i]) == "-a" && i + 1 < argc ) 
     	{
         	Ideal = "yes";
         	IdealFilePath = argv[i+1];
@@ -970,6 +930,12 @@ int main( int argc, char* argv[] )
 	//to quit easily.  This instead of doing the test on procid==0 and sending a kill to all other procs.
 	if (DoM == "yes")
 	{
+		if (nprocs < 2) Quit(procid, "-m needs at least 2 processes (one collects results, the others search).");
+		if (SamplingFreq < 1 || NumReplicates < 1 || MinCoreSize < 1) Quit(procid, "The core size, sampling frequency and number of replicates must be at least 1.");
+		int writable = 1;
+		if (procid == 0) { ofstream o(OutFilePath, ios::out | ios::app); writable = o.good(); }
+		MPI_Bcast(&writable, 1, MPI_INT, 0, MPI_COMM_WORLD);
+		if (!writable) Quit(procid, string("Cannot write the output file ") + OutFilePath + ".");
 		if (MinCoreSize > MaxCoreSize) 
 		{
 			if ( procid == 0 ) cout << "ERROR:  The minimum core size ("<<MinCoreSize<<") is greater than the maximum core size.  Please correct the command line arguments.  Quitting...\n\n";
@@ -1021,7 +987,7 @@ int main( int argc, char* argv[] )
 	{
 		char * d = MyBigRead(VarFilePath);
 		strcpy(VarFileBuffer, d); //convert the char* to a char array, presized from prior MPI_Bcast
-		strcpy(d,""); //clear char*
+		free(d);
 	}
 	
 	MPI_Bcast(&VarFileBuffer[0], f, MPI_CHAR, 0, MPI_COMM_WORLD); //broadcast the var file contents to all procs
@@ -1097,7 +1063,7 @@ int main( int argc, char* argv[] )
 	{
 		char * d = MyBigRead(DatFilePath);
 		strcpy(DatFileBuffer, d); //convert the char* to a char array, presized from prior MPI_Bcast
-		strcpy(d,""); //clear char*
+		free(d);
 	}
 	
 	MPI_Bcast(&DatFileBuffer[0], f, MPI_CHAR, 0, MPI_COMM_WORLD); //broadcast the dat file contents to all procs
@@ -1230,6 +1196,9 @@ int main( int argc, char* argv[] )
 		time (&startd);
 	}
 
+	vector<Alfreq> AlleleFrequencies; //used only by A*, which runs on the master
+	if (Ideal == "yes" && procid == 0)
+	{
 	//1. remove target alleles from AllAlleles
 	vector<int> AllRefAlleles = MyRemoveTargetAlleles(AllAlleles, AllColumnIDList, TargetColumnIDList);
 	vector<int>().swap(AllAlleles); //clear variable, no longer needed
@@ -1245,9 +1214,10 @@ int main( int argc, char* argv[] )
 	vector<vector<int> >().swap(RefAllelesIntoRows); //clear variable, no longer needed
 	
 	//4. calculate allele frequencies, finally (ignores missing data -9999)
-	vector<Alfreq> AlleleFrequencies;//(RefAllelesByLocus.size());  //declare vector of struct Alfreq
 	MyCalculateAlleleFrequencies(RefAllelesByLocus, AlleleFrequencies);
 	vector<std::pair<std::string, vector<int> > >().swap(RefAllelesByLocus); //clear variable, no longer needed
+	}
+	vector<int>().swap(AllAlleles);
 	
 	if (procid == 0) 
 	{
@@ -1302,13 +1272,15 @@ int main( int argc, char* argv[] )
 				}
 				if (breaker == 1) break;
 			}
+			if (breaker == 0) Quit(procid, "Kernel accession \"" + KernelAccessionList[i] + "\" is not in the dat file.");
 		}
 	}
 	//reverse sort KernelAccessionIndex, necessary later
 	std::sort(KernelAccessionIndex.begin(), KernelAccessionIndex.end(), std::greater<int>());
 
 	//seed the random number generator for each procid
-	unsigned long long seed = (unsigned long long)chrono::high_resolution_clock::now().time_since_epoch().count();
+	MPI_Bcast(&seed, 1, MPI_UNSIGNED_LONG_LONG, 0, MPI_COMM_WORLD);
+	if (procid == 0) cout << "  Random seed = " << seed << " (repeat with -s, same number of processes)\n";
 	std::mt19937_64 rng(seed*(procid+1));    // random-number engine used (Mersenne-Twister in this case), seeded with time*procid
 
 	//get maximum number of alleles possible at each locus for active and target
@@ -1401,6 +1373,9 @@ int main( int argc, char* argv[] )
 		}
 	*/	
 	
+	for (i=0;i<ActiveMaxAllelesList.size();++i) if (ActiveMaxAllelesList[i] == 0) Quit(procid, "A reference locus has no data in any accession.  Remove it from the var file (or give it type 0).");
+	for (i=0;i<TargetMaxAllelesList.size();++i) if (TargetMaxAllelesList[i] == 0) Quit(procid, "A target locus has no data in any accession.  Remove it from the var file (or give it type 0).");
+
 	//clean up a little
 	vector<unsigned int>().swap(sss);
 	vector<unsigned int>().swap(sst);	
@@ -1506,7 +1481,7 @@ int main( int argc, char* argv[] )
 	}
 		
 	//Terminate MPI.
-	MPI::Finalize ( );
+	MPI_Finalize();
 
 	return 0;
 }

@@ -147,8 +147,8 @@ void mp(
 						 // MPI_SOURCE, MPI_TAG, MPI_ERROR
 	
 	//MPI::Init ();  //Initialize MPI.
-	int nproc = MPI::COMM_WORLD.Get_size ( );  //Get the number of processes.
-	int procid = MPI::COMM_WORLD.Get_rank ( );  //Get the individual process ID.
+	int nproc; MPI_Comm_size(MPI_COMM_WORLD, &nproc);  //Get the number of processes.
+	int procid; MPI_Comm_rank(MPI_COMM_WORLD, &procid);  //Get the individual process ID.
 	
 	//set up vectors to fill with results
 	//below is a stupid way to calculate the number of rows in the output file, value l (which = V1) 
